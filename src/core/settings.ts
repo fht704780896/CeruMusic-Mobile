@@ -35,6 +35,10 @@ export interface AppSettings {
   autoSourceFallback: boolean
   /** Skip to the next track when playback fails and no other source can play it. */
   autoNextOnFailure: boolean
+  /** Resolve the next track's URL in advance so skipping feels immediate. */
+  preloadNextTrack: boolean
+  /** Let Media3 ExoPlayer handle audio on Android, falling back to WebView audio. */
+  useNativePlayer: boolean
   /** Swipe left/right on the player page to change tracks. */
   swipePlayer: boolean
   /** Swipe left/right between the three main tabs. */
@@ -80,6 +84,8 @@ export const settingsState = reactive<AppSettings>({
   allowAudioMix: true,
   autoSourceFallback: true,
   autoNextOnFailure: true,
+  preloadNextTrack: true,
+  useNativePlayer: true,
   swipePlayer: true,
   swipeTabs: true,
   systemLyrics: true,
@@ -322,6 +328,8 @@ const HOST_BOOLEAN_SETTINGS = [
   'allowAudioMix',
   'autoSourceFallback',
   'autoNextOnFailure',
+  'preloadNextTrack',
+  'useNativePlayer',
   'systemLyrics',
   'systemLyricsTranslation'
 ] as const satisfies readonly (keyof AppSettings)[]

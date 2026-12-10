@@ -5,7 +5,7 @@ const base = process.env.CERU_TEST_URL || 'http://127.0.0.1:5180'
 const executablePath =
   process.env.CHROME_PATH || 'C:/Program Files/Google/Chrome/Application/chrome.exe'
 
-function wavBuffer(seconds = 8, sampleRate = 8000) {
+function wavBuffer(seconds = 20, sampleRate = 8000) {
   const samples = seconds * sampleRate
   const buffer = Buffer.alloc(44 + samples * 2)
   buffer.write('RIFF', 0)

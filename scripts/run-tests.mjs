@@ -7,7 +7,8 @@ import { startDevServer } from './harness/browser.mjs'
 const SUITES = {
   smoke: [
     'test-list-window.mjs',
-    'test-player-morph.mjs'
+    'test-player-morph.mjs',
+    'test-playback-resilience.mjs'
   ],
   ui: [
     'test-search-entry-motion.mjs',

@@ -3,6 +3,7 @@ package com.ceru.music.mobile;
 import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -22,6 +23,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Properties;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
@@ -37,6 +39,7 @@ import java.util.regex.Pattern;
  */
 public class AudioCacheServer {
     private static final int BUFFER = 64 * 1024;
+    private static final long PART_META_MAX_AGE_MS = 7L * 24 * 60 * 60 * 1000;
     private static final Pattern HEADER_NAME = Pattern.compile("[!#$%&'*+.^_`|~0-9a-zA-Z-]{1,128}");
     private static final Pattern HEADER_VALUE = Pattern.compile("[^\\x00-\\x08\\x0a-\\x1f\\x7f]*");
     private static final Pattern BLOCKED_HEADER = Pattern.compile(
@@ -424,6 +427,46 @@ public class AudioCacheServer {
     }
 
     private void downloadAndServe(OutputStream out, String upstream, File cacheFile, boolean partial) throws IOException {
+        File part = new File(cacheFile.getAbsolutePath() + ".part");
+        File metaFile = new File(cacheFile.getAbsolutePath() + ".part.meta");
+        PartMeta meta = readMeta(metaFile, upstream);
+        long partLength = meta == null || !part.isFile() ? 0L : part.length();
+
+        if (partLength > 0 && (meta.contentLength <= 0 || partLength < meta.contentLength)) {
+            Map<String, String> headers = new HashMap<>();
+            if (meta.etag != null && !meta.etag.isEmpty()) {
+                headers.put("If-Range", meta.etag);
+            } else if (meta.lastModified != null && !meta.lastModified.isEmpty()) {
+                headers.put("If-Range", meta.lastModified);
+            }
+            HttpURLConnection resume = null;
+            boolean valid = false;
+            try {
+                resume = open(upstream, "bytes=" + partLength + "-", "GET", headers);
+                int code = resume.getResponseCode();
+                valid = code == 206 && acceptsResume(resume, partLength);
+                if (!valid) {
+                    resume.disconnect();
+                    resume = null;
+                }
+            } catch (IOException error) {
+                if (resume != null) resume.disconnect();
+                // 续传请求本身失败时保留 part/meta，下次播放继续尝试。
+                writeError(out, 502, "resume failed");
+                return;
+            }
+            if (valid) {
+                serveResumed(out, resume, upstream, part, metaFile, cacheFile, partLength);
+                return;
+            }
+            // 上游忽略 Range 或校验失败：清空半截文件，从头下载。
+            truncate(part);
+        }
+        downloadFresh(out, upstream, part, metaFile, cacheFile, partial);
+    }
+
+    private void downloadFresh(OutputStream out, String upstream, File part, File metaFile,
+                               File cacheFile, boolean partial) throws IOException {
         HttpURLConnection connection = open(upstream, null, "GET");
         int code = connection.getResponseCode();
         if (code != 200 && code != 206) {
@@ -433,6 +476,9 @@ public class AudioCacheServer {
         }
         long length = contentLength(connection);
         String type = connection.getContentType();
+        // 响应头一到就落 meta；中途断开时 part/meta 都留给下次续传。
+        writeMeta(metaFile, upstream, connection.getHeaderField("ETag"),
+                connection.getHeaderField("Last-Modified"), length);
         StringBuilder response = new StringBuilder();
         boolean ranged = partial && length > 0;
         response.append(ranged ? "HTTP/1.1 206 Partial Content\r\n" : "HTTP/1.1 200 OK\r\n");
@@ -442,10 +488,14 @@ public class AudioCacheServer {
         if (length > 0) response.append("Content-Length: ").append(length).append("\r\n");
         if (ranged) response.append("Content-Range: bytes 0-").append(length - 1).append('/').append(length).append("\r\n");
         response.append("Connection: close\r\n\r\n");
-        out.write(response.toString().getBytes(StandardCharsets.UTF_8));
-        out.flush();
+        try {
+            out.write(response.toString().getBytes(StandardCharsets.UTF_8));
+            out.flush();
+        } catch (IOException error) {
+            connection.disconnect();
+            throw error;
+        }
 
-        File part = new File(cacheFile.getAbsolutePath() + ".part");
         boolean complete = false;
         try (InputStream body = new BufferedInputStream(connection.getInputStream(), BUFFER);
              FileOutputStream sink = new FileOutputStream(part)) {
@@ -462,18 +512,148 @@ public class AudioCacheServer {
             sink.flush();
             complete = length <= 0 || written >= length;
         } catch (IOException error) {
-            // 用户拖动进度条会中断连接，半截文件不能留
+            // 用户拖动进度条会中断连接；半截文件和 meta 都保留给下次续传。
+            complete = false;
+        } finally {
+            connection.disconnect();
+            if (complete) finishPart(part, metaFile, cacheFile);
+        }
+    }
+
+    /** 206 续传：先把已有 part 回给客户端，再把新字节同时回传和追加落盘。 */
+    private void serveResumed(OutputStream out, HttpURLConnection connection, String upstream,
+                              File part, File metaFile, File cacheFile, long partLength) throws IOException {
+        String etag = connection.getHeaderField("ETag");
+        String lastModified = connection.getHeaderField("Last-Modified");
+        long added = contentLength(connection);
+        long total = partLength + added;
+        String type = connection.getContentType();
+        StringBuilder response = new StringBuilder();
+        response.append("HTTP/1.1 200 OK\r\n");
+        response.append("Content-Type: ").append(type == null ? "audio/mpeg" : type).append("\r\n");
+        response.append("Accept-Ranges: bytes\r\n");
+        response.append("Cache-Control: no-store\r\n");
+        response.append("Content-Length: ").append(total).append("\r\n");
+        response.append("Connection: close\r\n\r\n");
+        try {
+            out.write(response.toString().getBytes(StandardCharsets.UTF_8));
+            out.flush();
+        } catch (IOException error) {
+            connection.disconnect();
+            writeMeta(metaFile, upstream, etag, lastModified, total);
+            throw error;
+        }
+
+        boolean complete = false;
+        try (RandomAccessFile reader = new RandomAccessFile(part, "r");
+             FileOutputStream sink = new FileOutputStream(part, true);
+             InputStream body = new BufferedInputStream(connection.getInputStream(), BUFFER)) {
+            byte[] buffer = new byte[BUFFER];
+            long remaining = partLength;
+            while (remaining > 0) {
+                int read = reader.read(buffer, 0, (int) Math.min(buffer.length, remaining));
+                if (read < 0) break;
+                out.write(buffer, 0, read);
+                remaining -= read;
+                if (remaining % (BUFFER * 4) == 0) out.flush();
+            }
+            if (remaining > 0) throw new IOException("cache part truncated");
+            long written = 0;
+            int read;
+            while ((read = body.read(buffer)) > 0) {
+                out.write(buffer, 0, read);
+                sink.write(buffer, 0, read);
+                written += read;
+                if (written % (BUFFER * 4) < BUFFER) out.flush();
+            }
+            out.flush();
+            sink.flush();
+            complete = written >= added;
+        } catch (IOException error) {
             complete = false;
         } finally {
             connection.disconnect();
             if (complete) {
-                //noinspection ResultOfMethodCallIgnored
-                part.renameTo(cacheFile);
-                evict();
+                finishPart(part, metaFile, cacheFile);
             } else {
-                //noinspection ResultOfMethodCallIgnored
-                part.delete();
+                // 更新更新时间，让后续播放还能在 7 天窗口内续传。
+                writeMeta(metaFile, upstream, etag, lastModified, total);
             }
+        }
+    }
+
+    private void finishPart(File part, File metaFile, File cacheFile) {
+        //noinspection ResultOfMethodCallIgnored
+        part.renameTo(cacheFile);
+        deleteMeta(metaFile);
+        evict();
+    }
+
+    private static boolean acceptsResume(HttpURLConnection connection, long partLength) {
+        String range = connection.getHeaderField("Content-Range");
+        if (range == null || contentLength(connection) <= 0) return false;
+        return range.toLowerCase(Locale.ROOT).startsWith("bytes " + partLength + "-");
+    }
+
+    private void writeMeta(File metaFile, String upstream, String etag, String lastModified, long length) {
+        Properties properties = new Properties();
+        properties.setProperty("url", upstream);
+        if (etag != null && !etag.isEmpty()) properties.setProperty("etag", etag);
+        if (lastModified != null && !lastModified.isEmpty()) properties.setProperty("lastModified", lastModified);
+        if (length > 0) properties.setProperty("contentLength", Long.toString(length));
+        properties.setProperty("updatedAt", Long.toString(System.currentTimeMillis()));
+        try (FileOutputStream out = new FileOutputStream(metaFile)) {
+            properties.store(out, "ceru audio cache part");
+        } catch (IOException ignored) {
+        }
+    }
+
+    private PartMeta readMeta(File metaFile, String upstream) {
+        if (!metaFile.isFile()) return null;
+        Properties properties = new Properties();
+        try (FileInputStream in = new FileInputStream(metaFile)) {
+            properties.load(in);
+        } catch (IOException error) {
+            return null;
+        }
+        if (!upstream.equals(properties.getProperty("url"))) return null;
+        long now = System.currentTimeMillis();
+        long updatedAt;
+        try {
+            updatedAt = Long.parseLong(properties.getProperty("updatedAt", ""));
+        } catch (NumberFormatException error) {
+            return null;
+        }
+        if (updatedAt <= 0 || updatedAt > now + 60_000L || now - updatedAt > PART_META_MAX_AGE_MS) return null;
+        long length = -1;
+        try {
+            length = Long.parseLong(properties.getProperty("contentLength", "-1"));
+        } catch (NumberFormatException ignored) {
+        }
+        return new PartMeta(properties.getProperty("etag"), properties.getProperty("lastModified"), length);
+    }
+
+    private static void deleteMeta(File metaFile) {
+        //noinspection ResultOfMethodCallIgnored
+        metaFile.delete();
+    }
+
+    private static void truncate(File file) {
+        try (FileOutputStream out = new FileOutputStream(file)) {
+            out.flush();
+        } catch (IOException ignored) {
+        }
+    }
+
+    private static final class PartMeta {
+        final String etag;
+        final String lastModified;
+        final long contentLength;
+
+        PartMeta(String etag, String lastModified, long contentLength) {
+            this.etag = etag;
+            this.lastModified = lastModified;
+            this.contentLength = contentLength;
         }
     }
 
@@ -581,6 +761,16 @@ public class AudioCacheServer {
         connection.setRequestProperty("User-Agent", USER_AGENT);
         connection.setRequestProperty("Accept", "*/*");
         if (range != null) connection.setRequestProperty("Range", range);
+        return connection;
+    }
+
+    private HttpURLConnection open(String url, String range, String method, Map<String, String> headers) throws IOException {
+        HttpURLConnection connection = open(url, range, method);
+        if (headers != null) {
+            for (Map.Entry<String, String> header : headers.entrySet()) {
+                connection.setRequestProperty(header.getKey(), header.getValue());
+            }
+        }
         return connection;
     }
 

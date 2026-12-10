@@ -125,6 +125,8 @@ const ROW_TERMS: Record<string, string> = {
   'playback:mix': '与其他应用同时播放 同时播放 混音 音频焦点 其他应用',
   'playback:fallback': '播放失败自动切换音源 音源 失败 切换',
   'playback:autoNext': '播放失败自动下一首 无可切换音源 失败 切歌 跳过 下一首',
+  'playback:preloadNext': '预加载下一首 切歌 等待 地址解析',
+  'playback:nativePlayer': '原生播放器 Media3 ExoPlayer 播放 回退',
   'playback:swipePlayer': '播放页左右滑动切歌 手势 滑动 切歌',
   'playback:swipeTabs': '主页面左右滑动切换 手势 滑动 页面',
   'download:quality': '下载音质 音质 下载',
@@ -521,7 +523,9 @@ async function resetSettings(): Promise<void> {
     playOnHeadset: true,
     allowAudioMix: true,
     autoSourceFallback: true,
-    autoNextOnFailure: true
+    autoNextOnFailure: true,
+    preloadNextTrack: true,
+    useNativePlayer: true
   })
 }
 </script>
@@ -804,6 +808,24 @@ async function resetSettings(): Promise<void> {
             description="播放失败且其他音源也播不了时，接着播放下一首"
             :checked="settingsState.autoNextOnFailure"
             @toggle="updateSettings({ autoNextOnFailure: !settingsState.autoNextOnFailure })"
+          />
+
+          <SettingToggleRow
+            v-if="show('playback:preloadNext')"
+            icon="refresh"
+            label="预加载下一首"
+            description="播放时提前解析下一首地址，切歌等待更短"
+            :checked="settingsState.preloadNextTrack"
+            @toggle="updateSettings({ preloadNextTrack: !settingsState.preloadNextTrack })"
+          />
+
+          <SettingToggleRow
+            v-if="show('playback:nativePlayer')"
+            icon="play"
+            label="使用原生播放器"
+            description="Android 上由原生播放器接管音频，失败时自动回退到内置播放器"
+            :checked="settingsState.useNativePlayer"
+            @toggle="updateSettings({ useNativePlayer: !settingsState.useNativePlayer })"
           />
 
           <SettingToggleRow

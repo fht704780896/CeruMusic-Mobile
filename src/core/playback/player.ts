@@ -16,16 +16,39 @@ import {
   syncBackgroundLyrics,
   syncBackgroundProgress
 } from '../native/backgroundAudio'
+import {
+  loadNativePlayer,
+  nativePlayerAvailable,
+  onNativePlayerEnded,
+  onNativePlayerError,
+  onNativePlayerProgress,
+  onNativePlayerState,
+  pauseNativePlayer,
+  playNativePlayer,
+  seekNativePlayer,
+  setNativePlayerRate,
+  setNativePlayerVolume,
+  stopNativePlayer
+} from '../native/nativePlayer'
 import { toTrack, type Track } from '../track'
 import { matchCloudLyrics } from '../lyrics/cloud'
 import { normalizeTimedWords, type TimedLyricWord } from '../lyrics/timeline'
 import { playableSource, providerForTrack, trackQualityCandidates } from './source'
+import {
+  cleanupPlaybackPreferences,
+  isQualityCoolingDown,
+  isSourceCoolingDown,
+  notePlaybackFailure,
+  notePlaybackSuccess,
+  preferredQualityFor,
+  recordingKey
+} from './sourcePreference'
 import { localUrlFor } from '../downloads'
 import { cachedAudioUrl } from '../cache/audioCache'
 import { logEvent } from '../logs'
 import { isWebDavTrack } from '../sync/webdavMedia'
 import { qualityLabel } from '../quality'
-import { sourcesOf, sameRecording, sourceKey, sourceLabel, withSources } from '../trackGrouping'
+import { sourcesOf, sameRecording, sourceKey, sourceLabel, trackKey, withSources } from '../trackGrouping'
 
 export type { Track } from '../track'
 export { toTrack }
@@ -88,6 +111,32 @@ let loadTimer: ReturnType<typeof setTimeout> | null = null
 /** 连续自动跳歌次数；整队列表都不可播时停下，避免一首接一首无限循环。 */
 let failureSkipCount = 0
 
+const RESOLVE_TIMEOUT_MS = 5_000
+const PLAY_READY_TIMEOUT_MS = 9_000
+const LAST_QUALITY_TIMEOUT_MS = 25_000
+const WEBDAV_TIMEOUT_MS = 60_000
+const PRELOAD_TTL_MS = 120_000
+const FALLBACK_CACHE_TTL_MS = 15 * 60_000
+
+interface ResolvedSource {
+  url: string
+  fallbackUrl: string
+  quality?: string
+  release?: () => void
+}
+
+interface PreloadedSource extends ResolvedSource {
+  key: string
+  quality: string
+  expiresAt: number
+}
+
+let nativePlayerActive = false
+let nativePlayerCheck: Promise<boolean> | null = null
+let preloadedNext: PreloadedSource | null = null
+let preloadController: AbortController | null = null
+const fallbackCache = new Map<string, { value: Track | null; at: number }>()
+
 function clearLoadTimer(): void {
   if (loadTimer) {
     clearTimeout(loadTimer)
@@ -97,6 +146,7 @@ function clearLoadTimer(): void {
 
 /** Stops the shared audio element and drops its current source. */
 function detachAudioSource(): void {
+  if (nativePlayerActive) void stopNativeIfActive()
   if (!audio) return
   intentionalPause = true
   awaitingLoad = false
@@ -169,6 +219,115 @@ export function currentTrack(): Track | undefined {
   return playerState.queue[playerState.index]
 }
 
+function currentPlaybackId(): string {
+  const track = currentTrack()
+  return track ? trackKey(track) : ''
+}
+
+function isCurrentNativeId(id: string): boolean {
+  return Boolean(id) && id === currentPlaybackId()
+}
+
+function clearPreloadedNext(): void {
+  preloadController?.abort()
+  preloadController = null
+  const source = preloadedNext
+  preloadedNext = null
+  source?.release?.()
+}
+
+function consumePreloaded(track: Track, quality: string): PreloadedSource | null {
+  const source = preloadedNext
+  if (!source || source.key !== trackKey(track) || source.expiresAt < Date.now()) {
+    clearPreloadedNext()
+    return null
+  }
+  if (quality && source.quality && source.quality !== quality) {
+    clearPreloadedNext()
+    return null
+  }
+  preloadedNext = null
+  preloadController?.abort()
+  preloadController = null
+  return source
+}
+
+async function syncNativeWakeLock(): Promise<void> {
+  await syncWakeLock()
+}
+
+async function ensureNativePlayer(): Promise<boolean> {
+  if (!settingsState.useNativePlayer) {
+    nativePlayerActive = false
+    return false
+  }
+  if (!nativePlayerCheck) {
+    nativePlayerCheck = nativePlayerAvailable()
+      .then(async (available) => {
+        if (!available) return false
+        await Promise.all([
+          onNativePlayerState((state) => {
+            if (!isCurrentNativeId(state.id)) return
+            playerState.playing = Boolean(state.playing)
+            playerState.loading = Boolean(state.loading)
+            if (Number.isFinite(state.durationMs)) playerState.duration = state.durationMs / 1000
+            if (Number.isFinite(state.positionMs)) playerState.currentTime = clampMediaTime(state.positionMs / 1000)
+            if (state.playing) playerState.error = ''
+            updateActiveLyric()
+            const track = currentTrack()
+            if (track) {
+              syncBackgroundAudio(track, state.playing, state.positionMs, state.durationMs)
+              updatePositionState()
+              void syncNativeWakeLock()
+            }
+          }),
+          onNativePlayerProgress((progress) => {
+            if (!isCurrentNativeId(progress.id) || !playerState.playing) return
+            if (Number.isFinite(progress.durationMs)) playerState.duration = progress.durationMs / 1000
+            if (Number.isFinite(progress.positionMs)) playerState.currentTime = clampMediaTime(progress.positionMs / 1000)
+            updateActiveLyric()
+            updatePositionState()
+            const now = Date.now()
+            if (now - lastProgressSync > 3000) {
+              lastProgressSync = now
+              syncBackgroundProgress(progress.positionMs, progress.durationMs)
+              persist()
+            }
+          }),
+          onNativePlayerError((error) => {
+            if (!isCurrentNativeId(error.id)) return
+            const track = currentTrack()
+            if (!track) return
+            void recoverFromFailure(
+              track,
+              new Error(error.message || '原生播放器播放失败'),
+              resolveToken,
+              new Set([sourceKey(track)]),
+              new Set(),
+              playerState.currentTime,
+              true
+            ).catch(() => undefined)
+          }),
+          onNativePlayerEnded((payload) => {
+            if (!isCurrentNativeId(payload.id)) return
+            void handleEnded()
+          })
+        ])
+        return true
+      })
+      .catch(() => false)
+  }
+  nativePlayerActive = await nativePlayerCheck
+  return nativePlayerActive
+}
+
+async function stopNativeIfActive(): Promise<void> {
+  if (!nativePlayerActive) return
+  try {
+    await stopNativePlayer()
+  } catch {}
+}
+
 /**
  * 设置里切换「岛歌词兼容」后，让原生按新开关重算媒体标题。
  * 播放中靠进度同步就能生效，这里补的是暂停状态下的那一次。
@@ -214,6 +373,7 @@ export function savePlaybackState(): void {
   // timeupdate can be throttled in the background; read the element directly.
   if (
     audio &&
+    !nativePlayerActive &&
     !startPending &&
     !awaitingLoad &&
     audio.getAttribute('src') &&
@@ -226,6 +386,7 @@ export function savePlaybackState(): void {
 
 export function restorePlayer(): void {
   try {
+    cleanupPlaybackPreferences()
     const raw = localStorage.getItem(STORAGE_KEY)
     if (!raw) return
     const saved = JSON.parse(raw)
@@ -305,7 +466,7 @@ function applyMediaClock(media: number): void {
  */
 function tickClock(): void {
   clockRaf = null
-  if (!audio || !playerState.playing) return
+  if (!audio || nativePlayerActive || !playerState.playing) return
   const now = performance.now()
   if (awaitingLoad) {
     // 新音源还没就位：audio.currentTime 仍是上一首的位置，别写回界面。
@@ -321,7 +482,7 @@ function tickClock(): void {
 
 function startClock(): void {
   resetClock()
-  if (clockRaf !== null) return
+  if (nativePlayerActive || clockRaf !== null) return
   clockRaf = requestAnimationFrame(tickClock)
 }
 
@@ -427,7 +588,8 @@ export function initPlayer(): void {
       try {
         const choices = trackQualityCandidates(track)
         const used = choices.indexOf(playerState.resolvedQuality || undefined)
-        const lower = used >= 0 ? choices.slice(used + 1) : []
+        const lower = (used >= 0 ? choices.slice(used + 1) : [])
+          .filter((q): q is string => Boolean(q) && !isQualityCoolingDown(track, q || ''))
         if (lower.length) {
           void startPlayback(track, playerState.currentTime, true, lower).catch(() => {})
           return
@@ -473,8 +635,9 @@ export function initPlayer(): void {
 
 /** Applies the configured playback speed to the shared audio element. */
 export function applyPlaybackRate(): void {
-  if (!audio) return
   const rate = Math.max(0.5, Math.min(2, Number(settingsState.playbackRate) || 1))
+  if (nativePlayerActive) void setNativePlayerRate(rate).catch(() => undefined)
+  if (!audio) return
   try {
     audio.playbackRate = rate
     ;(audio as any).preservesPitch = true
@@ -483,14 +646,16 @@ export function applyPlaybackRate(): void {
 }
 
 function updatePositionState(): void {
-  if (!('mediaSession' in navigator) || !audio) return
+  if (!('mediaSession' in navigator)) return
   try {
-    const duration = Number.isFinite(audio.duration) ? audio.duration : 0
-    if (duration > 0) {
+    const duration = nativePlayerActive ? playerState.duration : audio?.duration || 0
+    const position = nativePlayerActive ? playerState.currentTime : audio?.currentTime || 0
+    const rate = nativePlayerActive ? Number(settingsState.playbackRate) || 1 : audio?.playbackRate || 1
+    if (Number.isFinite(duration) && duration > 0) {
       navigator.mediaSession.setPositionState({
         duration,
-        playbackRate: audio.playbackRate,
-        position: Math.min(audio.currentTime, duration)
+        playbackRate: rate,
+        position: Math.min(position, duration)
       })
     }
   } catch {}
@@ -528,23 +693,24 @@ function absoluteArtwork(url: string): string {
   return new URL(url, location.href).href
 }
 
-async function resolvePlaybackUrls(track: Track, quality = playerState.quality, signal?: AbortSignal): Promise<{ url: string; fallbackUrl: string; release?: () => void }> {
+async function resolvePlaybackUrls(track: Track, quality = playerState.quality, signal?: AbortSignal): Promise<ResolvedSource> {
   const local = localUrlFor(track)
   if (local) {
     playerState.resolvedQuality = 'local'
-    return { url: local, fallbackUrl: '' }
+    return { url: local, fallbackUrl: '', quality: 'local' }
   }
   const source = await playableSource(track, quality, signal)
   if (signal?.aborted) source.release?.()
   signal?.throwIfAborted()
   const remote = source.url
-  playerState.resolvedQuality = source.quality || quality || ''
+  const resolvedQuality = source.quality || quality || ''
+  playerState.resolvedQuality = resolvedQuality
   // 本机音乐已经是 127.0.0.1 直出，再套一层缓存代理没有意义，还会白占磁盘。
   if (source.release || track.pluginId === 'local' || !settingsState.playbackCache) {
-    return { url: remote, fallbackUrl: '', release: source.release }
+    return { url: remote, fallbackUrl: '', quality: resolvedQuality, release: source.release }
   }
   const cached = await cachedAudioUrl(remote)
-  return { url: cached, fallbackUrl: cached === remote ? '' : remote }
+  return { url: cached, fallbackUrl: cached === remote ? '' : remote, quality: resolvedQuality }
 }
 
 function releasePlaybackSource(): void {
@@ -553,24 +719,79 @@ function releasePlaybackSource(): void {
   release?.()
 }
 
-/** Only selected/running sources; exact recording checks prevent unrelated covers being substituted. */
+function fallbackProviders(): ProviderHandle[] {
+  const capable = (p: ProviderHandle) =>
+    p.methods.includes('tracks.search') && p.methods.includes('tracks.resolve')
+  const primary = searchProviders().filter(capable)
+  const all = allProviders(true).filter(capable)
+  return [...primary, ...all.filter((p) => !primary.some((q) => sourceKey(p) === sourceKey(q)))]
+}
+
+async function searchProviderForFallback(provider: ProviderHandle, track: Track): Promise<Track | null> {
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), 6_000)
+  const queries = [
+    `${track.title} ${track.artist}`.trim(),
+    track.title
+  ].filter(Boolean)
+  try {
+    for (const query of queries) {
+      try {
+        const page = await invokeProvider(
+          provider,
+          'tracks.search',
+          [{ query, kinds: ['track'], filters: {}, limit: 10 }],
+          controller.signal
+        )
+        const candidate = (page?.items || [])
+          .filter((item: any) => item?.ref?.kind === 'track')
+          .map((item: any) => toTrack(item, provider))
+          .find((item: Track) => sameRecording(track, item))
+        if (candidate) return candidate
+      } catch {
+        // Try the shorter query before giving up on this provider.
+      }
+    }
+    return null
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+/** All running sources are eligible; exact recording checks prevent unrelated covers being substituted. */
 async function findFallbackTrack(track: Track, attempted: Set<string>, searched: Set<string>): Promise<Track | null> {
   if (!settingsState.autoSourceFallback) return null
-  const eligible = searchProviders().filter(p => !attempted.has(sourceKey(p)) && p.methods.includes('tracks.search') && p.methods.includes('tracks.resolve'))
-  const known = sourcesOf(track)
-  for (const source of known) if (eligible.some(p=>p.pluginId===source.pluginId&&p.providerId===source.providerId) && sameRecording(track,source)) return withSources(source,known)
-  for (const provider of eligible) {
-    if (searched.has(sourceKey(provider))) continue
-    searched.add(sourceKey(provider))
-    const controller = new AbortController(), timer = setTimeout(()=>controller.abort(),12_000)
-    try {
-      const page = await invokeProvider(provider,'tracks.search',[{query:`${track.title} ${track.artist}`.trim(),kinds:['track'],filters:{},limit:10}],controller.signal)
-      const candidate = (page?.items || []).filter((x:any)=>x.ref?.kind==='track').map((x:any)=>toTrack(x,provider)).find((t:Track)=>sameRecording(track,t))
-      if (candidate) return withSources(candidate,[...known,candidate])
-    } catch { /* This source failed this lookup; continue without looping back to it. */ }
-    finally { clearTimeout(timer) }
+  const key = recordingKey(track)
+  const cached = fallbackCache.get(key)
+  if (cached && cached.at + FALLBACK_CACHE_TTL_MS > Date.now()) {
+    if (cached.value && !isSourceCoolingDown(cached.value)) return cached.value
+    if (!cached.value) return null
   }
-  return null
+
+  const eligible = fallbackProviders().filter((p) => !attempted.has(sourceKey(p)))
+  const known = sourcesOf(track)
+  for (const source of known) {
+    if (
+      eligible.some((p) => p.pluginId === source.pluginId && p.providerId === source.providerId) &&
+      sameRecording(track, source) &&
+      !isSourceCoolingDown(source)
+    ) return withSources(source, known)
+  }
+
+  const pending = eligible.filter((p) => !searched.has(sourceKey(p)))
+  for (const provider of pending) searched.add(sourceKey(provider))
+  const results = pending.length
+    ? await Promise.allSettled(pending.map((provider) => searchProviderForFallback(provider, track)))
+    : []
+  let fallback: Track | null = null
+  for (const result of results) {
+    if (result.status === 'fulfilled' && result.value) {
+      fallback = withSources(result.value, [...known, result.value])
+      break
+    }
+  }
+  fallbackCache.set(key, { value: fallback, at: Date.now() })
+  return fallback
 }
 
 /** 播放失败后的恢复顺序：先换源，再按设置跳到下一首；返回 true 表示已有后续播放任务。 */
@@ -584,6 +805,8 @@ async function recoverFromFailure(
   allowFallback: boolean
 ): Promise<boolean> {
   if (token !== resolveToken) return true
+  clearPreloadedNext()
+  notePlaybackFailure(track, playerState.resolvedQuality)
   detachAudioSource()
   playerState.loading = false
   playerState.playing = false
@@ -649,15 +872,49 @@ async function advanceAfterFailure(track: Track, token: number): Promise<boolean
   return true
 }
 
+async function scheduleNextPreload(current: Track, token: number): Promise<void> {
+  clearPreloadedNext()
+  if (!settingsState.preloadNextTrack || playerState.mode === 'repeat-one') return
+  const index = nextIndex(1)
+  if (index < 0 || index === playerState.index) return
+  const track = playerState.queue[index]
+  if (!track) return
+  const quality = preferredQualityFor(track) || playerState.quality || ''
+  const controller = new AbortController()
+  preloadController = controller
+  const timer = setTimeout(() => controller.abort(), RESOLVE_TIMEOUT_MS)
+  try {
+    const source = await resolvePlaybackUrls(track, quality, controller.signal)
+    if (token !== resolveToken || controller.signal.aborted) {
+      source.release?.()
+      return
+    }
+    preloadedNext = {
+      ...source,
+      key: trackKey(track),
+      quality: source.quality || quality,
+      expiresAt: Date.now() + PRELOAD_TTL_MS
+    }
+    void current
+  } catch {
+    // Preloading is best-effort; a failed probe must not affect the current track.
+  } finally {
+    clearTimeout(timer)
+    if (preloadController === controller) preloadController = null
+  }
+}
+
 async function startPlayback(
   track: Track,
   seekTo = 0,
   allowFallback = true,
   remainingQualities?: Array<string | undefined>,
   attempted = new Set<string>(),
-  searched = new Set<string>()
+  searched = new Set<string>(),
+  preloaded?: PreloadedSource | null
 ): Promise<void> {
   if (!audio) initPlayer()
+  await ensureNativePlayer()
   if (releaseAttachedSource) detachAudioSource()
   intentionalPause = false
   autoResumeAttempts = 0
@@ -671,7 +928,6 @@ async function startPlayback(
   playerState.error = ''
   playerState.resolvedQuality = ''
   playerState.currentTime = seekTo
-  // 从这里开始到新源 metadata 到达，进度条只认 seekTo，不许读旧的 audio.currentTime。
   awaitingLoad = true
   clearLoadTimer()
   playerState.duration = track.durationMs ? track.durationMs / 1000 : 0
@@ -680,6 +936,7 @@ async function startPlayback(
   playerState.activeLyric = -1
   syncBackgroundLyrics(track, [])
   attachMediaSession(track)
+  const startedAt = performance.now()
   logEvent(
     'info',
     'PLAYER',
@@ -692,64 +949,133 @@ async function startPlayback(
   )
   void loadLyrics(track)
   try {
-    const qualities = localUrlFor(track) || track.pluginId === 'local' || isWebDavTrack(track) ? [undefined] : remainingQualities || trackQualityCandidates(track, playerState.quality)
+    const localOnly = Boolean(localUrlFor(track)) || track.pluginId === 'local' || isWebDavTrack(track)
+    let qualities: Array<string | undefined> = localOnly
+      ? [undefined]
+      : remainingQualities || trackQualityCandidates(track, playerState.quality)
+    if (!localOnly && !remainingQualities) {
+      const seen = new Set<string>()
+      const preferred = preferredQualityFor(track)
+      qualities = [preferred, ...qualities]
+        .filter((q): q is string => Boolean(q) && !isQualityCoolingDown(track, q || ''))
+        .filter((q) => {
+          const key = q || '__default__'
+          if (seen.has(key)) return false
+          seen.add(key)
+          return true
+        })
+      if (!qualities.length) throw new Error('该曲目近期播放失败，暂时跳过')
+    }
+
     for (let index = 0; index < qualities.length; index++) {
       const quality = qualities[index]
       if (token !== resolveToken) return
       playerState.resolvedQuality = quality || ''
-      const controller = new AbortController(); playbackController = controller
+      const preloadedForThis = index === 0
+        ? preloaded || consumePreloaded(track, quality || '')
+        : null
+      const resolveController = new AbortController()
+      playbackController = resolveController
+      const resolveTimer = setTimeout(
+        () => resolveController.abort(new Error('播放地址解析超时')),
+        isWebDavTrack(track) ? WEBDAV_TIMEOUT_MS : RESOLVE_TIMEOUT_MS
+      )
+      let source: ResolvedSource
+      const resolveStartedAt = performance.now()
+      try {
+        source = preloadedForThis || await resolvePlaybackUrls(track, quality, resolveController.signal)
+        playerState.resolvedQuality = source.quality || quality || ''
+      } finally {
+        clearTimeout(resolveTimer)
+      }
+      if (token !== resolveToken) {
+        source!.release?.()
+        return
+      }
+      resolveController.signal.throwIfAborted()
+
+      const playController = new AbortController()
+      playbackController = playController
       let onMetadata: (() => void) | undefined
-      let rejectAbort: (reason: unknown) => void = () => {}
-      const aborted = new Promise<never>((_resolve, reject) => { rejectAbort = reject })
-      const onAbort = () => rejectAbort(controller.signal.reason || new Error('播放已取消'))
-      controller.signal.addEventListener('abort', onAbort, { once:true })
-      const timer = setTimeout(() => controller.abort(new Error(`${qualityLabel(quality)}音质加载超时`)), isWebDavTrack(track) ? 60_000 : 12_000)
+      let rejectPlay: (reason: unknown) => void = () => {}
+      const aborted = new Promise<never>((_resolve, reject) => { rejectPlay = reject })
+      const onAbort = () => rejectPlay(playController.signal.reason || new Error('播放已取消'))
+      playController.signal.addEventListener('abort', onAbort, { once: true })
+      const playTimeout = isWebDavTrack(track)
+        ? WEBDAV_TIMEOUT_MS
+        : index === qualities.length - 1 ? LAST_QUALITY_TIMEOUT_MS : PLAY_READY_TIMEOUT_MS
+      const playTimer = setTimeout(
+        () => playController.abort(new Error(`${qualityLabel(quality)}音质起播超时`)),
+        playTimeout
+      )
+      const playStartedAt = performance.now()
       try {
         await Promise.race([aborted, (async () => {
-          const { url, fallbackUrl, release } = await resolvePlaybackUrls(track, quality, controller.signal)
-          if (controller.signal.aborted || token !== resolveToken) {
-            release?.()
-            controller.signal.throwIfAborted()
-            return
-          }
           releasePlaybackSource()
-          releaseAttachedSource = release
-          audio!.src = url; applyPlaybackRate()
-          onMetadata = () => {
-            if (token !== resolveToken || controller.signal.aborted) return
+          releaseAttachedSource = source.release
+          if (nativePlayerActive) {
+            const result = await loadNativePlayer({
+              id: trackKey(track),
+              url: source.url,
+              fallbackUrl: source.fallbackUrl || undefined,
+              positionMs: Math.round(seekTo * 1000),
+              volume: playerState.volume,
+              playbackRate: Math.max(0.5, Math.min(2, Number(settingsState.playbackRate) || 1)),
+              playing: true
+            })
+            if (Number.isFinite(result?.durationMs) && result.durationMs! > 0) {
+              playerState.duration = result.durationMs! / 1000
+            }
             awaitingLoad = false
-            if (seekTo > 0) { try { audio!.currentTime = seekTo } catch {} }
-            resetClock()
+          } else {
+            audio!.src = source.url
+            applyPlaybackRate()
+            onMetadata = () => {
+              if (token !== resolveToken || playController.signal.aborted) return
+              awaitingLoad = false
+              if (seekTo > 0) { try { audio!.currentTime = seekTo } catch {} }
+              resetClock()
+            }
+            audio!.addEventListener('loadedmetadata', onMetadata, { once: true })
+            try { await audio!.play() }
+            catch (error) {
+              playController.signal.throwIfAborted()
+              if (!source.fallbackUrl || token !== resolveToken) throw error
+              logEvent('warn', 'PLAYER', '本机播放缓存不可用，改用原始音频地址', String(error))
+              audio!.src = source.fallbackUrl
+              applyPlaybackRate()
+              await audio!.play()
+            }
           }
-          audio!.addEventListener('loadedmetadata', onMetadata, { once:true })
-          try { await audio!.play() }
-          catch (error) {
-            controller.signal.throwIfAborted()
-            if (!fallbackUrl || token !== resolveToken) throw error
-            logEvent('warn', 'PLAYER', '本机播放缓存不可用，改用原始音频地址', String(error))
-            audio!.src = fallbackUrl; applyPlaybackRate(); await audio!.play()
-          }
-          controller.signal.throwIfAborted()
+          playController.signal.throwIfAborted()
         })()])
         if (token !== resolveToken) return
         if (index > 0) notify(`自动音质已回落至${qualityLabel(playerState.resolvedQuality)}`)
+        logEvent(
+          'info',
+          'PLAYER',
+          '播放阶段耗时',
+          `quality=${qualityLabel(playerState.resolvedQuality)}；resolve=${Math.round(performance.now() - resolveStartedAt)}ms；playReady=${Math.round(performance.now() - playStartedAt)}ms；engine=${nativePlayerActive ? 'native' : 'webview'}`
+        )
         break
       } catch (error) {
-        // A failed attempt never reaches metadata; drop its listener so retries do not accumulate closures.
         if (onMetadata) audio?.removeEventListener('loadedmetadata', onMetadata)
         onMetadata = undefined
         if (token !== resolveToken) return
-        controller.abort(); detachAudioSource()
+        playController.abort()
+        detachAudioSource()
         if (index === qualities.length - 1) throw error
-        awaitingLoad = true; playerState.playing = false; playerState.loading = true
+        awaitingLoad = true
+        playerState.playing = false
+        playerState.loading = true
         logEvent('warn', 'PLAYER', `${qualityLabel(quality)}不可用，尝试较低音质`, String(error))
       } finally {
-        clearTimeout(timer); controller.signal.removeEventListener('abort', onAbort)
-        if (playbackController === controller) playbackController = null
+        clearTimeout(playTimer)
+        playController.signal.removeEventListener('abort', onAbort)
+        if (playbackController === playController) playbackController = null
       }
     }
-    // 旧请求不再拥有共享 audio，即使新歌曲用了同一 URL 也不能暂停它。
-    // 用户主动取消已由 cancelPendingStart() 停止并卸载音源。
+
     if (token !== resolveToken) return
     clearLoadTimer()
     startPending = false
@@ -757,12 +1083,18 @@ async function startPlayback(
     playerState.playing = true
     playerState.loading = false
     playerState.error = ''
-    startBackgroundAudio(
-      track,
-      true,
-      (audio!.currentTime || 0) * 1000,
-      (playerState.duration || 0) * 1000
+    awaitingLoad = false
+    const positionMs = Math.round(playerState.currentTime * 1000)
+    const durationMs = Math.round(playerState.duration * 1000)
+    startBackgroundAudio(track, true, positionMs, durationMs)
+    notePlaybackSuccess(track, playerState.resolvedQuality)
+    logEvent(
+      'info',
+      'PLAYER',
+      '起播完成',
+      `total=${Math.round(performance.now() - startedAt)}ms；engine=${nativePlayerActive ? 'native' : 'webview'}；source=${sourceLabel(track)}`
     )
+    void scheduleNextPreload(track, token)
     addHistory(track)
     persist()
   } catch (error: any) {
@@ -778,6 +1110,7 @@ async function startPlayback(
 
 export async function playTracks(tracks: Track[], index = 0): Promise<void> {
   failureSkipCount = 0
+  clearPreloadedNext()
   playerState.queue = [...tracks]
   playerState.index = Math.max(0, Math.min(index, tracks.length - 1))
   playerState.currentTime = 0
@@ -787,6 +1120,7 @@ export async function playTracks(tracks: Track[], index = 0): Promise<void> {
 
 export async function playTrack(track: Track, queue?: Track[]): Promise<void> {
   failureSkipCount = 0
+  clearPreloadedNext()
   if (queue) {
     const index = queue.findIndex(
       (item) => item.id === track.id && item.providerId === track.providerId
@@ -808,22 +1142,34 @@ export async function playTrack(track: Track, queue?: Track[]): Promise<void> {
 
 export async function togglePlay(): Promise<void> {
   const track = currentTrack()
-  if (!audio || !track) return
-  // While a start is being prepared, the button means "cancel this start".
+  if (!track) return
   if (startPending) {
     cancelPendingStart()
     updatePositionState()
     return
   }
-  // A quality change while paused invalidates the loaded source.
   if (reloadRequired) {
     reloadRequired = false
     await startPlayback(track, playerState.currentTime || 0)
     return
   }
-  // After an app restart the restored queue has no audio source. Start the
-  // track instead of calling play() on an empty element forever.
-  if (!audio.getAttribute('src')) {
+  if (nativePlayerActive) {
+    if (playerState.playing) {
+      intentionalPause = true
+      await pauseNativePlayer()
+    } else {
+      intentionalPause = false
+      autoResumeAttempts = 0
+      try {
+        await playNativePlayer()
+      } catch (error: any) {
+        playerState.error = error?.message ?? '播放失败'
+      }
+    }
+    updatePositionState()
+    return
+  }
+  if (!audio || !audio.getAttribute('src')) {
     await startPlayback(track, playerState.currentTime || 0)
     return
   }
@@ -845,19 +1191,28 @@ export async function togglePlay(): Promise<void> {
 
 export async function resume(): Promise<void> {
   const track = currentTrack()
-  if (!audio || !track) return
-  // A start is already in flight; don't fall back to the previous source.
+  if (!track) return
   if (startPending) return
   if (reloadRequired) {
     reloadRequired = false
     await startPlayback(track, playerState.currentTime || 0)
     return
   }
-  if (!audio.getAttribute('src')) {
+  if (nativePlayerActive) {
+    if (!playerState.playing) {
+      intentionalPause = false
+      autoResumeAttempts = 0
+      try {
+        await playNativePlayer()
+      } catch {}
+    }
+    return
+  }
+  if (!audio || !audio.getAttribute('src')) {
     await startPlayback(track, playerState.currentTime || 0)
     return
   }
-  if (audio && audio.paused) {
+  if (audio.paused) {
     intentionalPause = false
     autoResumeAttempts = 0
     try {
@@ -869,28 +1224,33 @@ export async function resume(): Promise<void> {
 export function pause(): void {
   intentionalPause = true
   cancelPendingStart()
+  if (nativePlayerActive) void pauseNativePlayer().catch(() => undefined)
   audio?.pause()
 }
 
 export function seek(time: number): void {
-  if (!audio) return
-  const duration = Number.isFinite(audio.duration) ? audio.duration : playerState.duration
+  const duration = nativePlayerActive || !audio
+    ? playerState.duration
+    : Number.isFinite(audio.duration) ? audio.duration : playerState.duration
   const value = Math.max(0, Math.min(Number(time) || 0, duration || 0))
-  try {
-    audio.currentTime = value
-    playerState.currentTime = value
-    resetClock()
-    updateActiveLyric()
-    updatePositionState()
-    if (currentTrack()) {
-      seekBackgroundAudio(value * 1000, (duration || 0) * 1000)
-    }
-  } catch {}
+  playerState.currentTime = value
+  if (nativePlayerActive) {
+    void seekNativePlayer(Math.round(value * 1000)).catch(() => undefined)
+  } else if (audio) {
+    try {
+      audio.currentTime = value
+    } catch {}
+  }
+  resetClock()
+  updateActiveLyric()
+  updatePositionState()
+  if (currentTrack()) seekBackgroundAudio(value * 1000, (duration || 0) * 1000)
 }
 
 function setVolume(value: number): void {
   const volume = Math.max(0, Math.min(1, Number(value) || 0))
   playerState.volume = volume
+  if (nativePlayerActive) void setNativePlayerVolume(volume).catch(() => undefined)
   if (audio) audio.volume = volume
   persist()
 }
@@ -949,11 +1309,12 @@ export function setQuality(quality: string): void {
   updateSettings({ quality })
   persist()
   if (!changed) return
+  clearPreloadedNext()
   const track = currentTrack()
   if (!track) return
   if (playerState.playing || startPending || playerState.loading) {
     void startPlayback(track, startPending ? pendingStartSeek : playerState.currentTime).catch(() => {})
-  } else if (audio?.getAttribute('src')) {
+  } else if (nativePlayerActive || audio?.getAttribute('src')) {
     // Keep the current position, but reload when playback resumes.
     reloadRequired = true
   }
@@ -985,8 +1346,10 @@ export async function next(): Promise<void> {
   if (index < 0) return
   if (index === playerState.index && playerState.mode === 'order') return
   playerState.index = index
+  const track = playerState.queue[index]
+  const preloaded = consumePreloaded(track, playerState.quality)
   persist()
-  await startPlayback(playerState.queue[index])
+  await startPlayback(track, 0, true, undefined, undefined, undefined, preloaded)
 }
 
 export async function previous(): Promise<void> {
@@ -995,6 +1358,7 @@ export async function previous(): Promise<void> {
     seek(0)
     return
   }
+  clearPreloadedNext()
   const index = nextIndex(-1)
   if (index < 0) return
   playerState.index = index
@@ -1051,6 +1415,7 @@ export function removeFromQueue(index: number): void {
 
 export function clearQueue(): void {
   cancelPendingStart()
+  clearPreloadedNext()
   reloadRequired = false
   playerState.queue = []
   playerState.index = -1

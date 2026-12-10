@@ -18,14 +18,29 @@ export interface TrackSource {
   release?: () => void
 }
 
-/** Intersect the owning source capabilities with the song, never advertise unsupported tiers. */
+/**
+ * Build an ordered candidate list from both provider and track metadata.
+ *
+ * Old code threw when the two lists had no intersection, which made otherwise
+ * playable tracks fail before a single resolve request. The plugin is the final
+ * authority: let it reject an unsupported tier quickly instead.
+ */
 export function trackQualityCandidates(track: Track, requested = ''): Array<string | undefined> {
   const provider = providerForTrack(track)
   if (!provider) throw new Error('音源插件未启用')
   const order = provider.qualities.length ? provider.qualities : track.qualities
-  const available = provider.qualities.length && track.qualities.length ? provider.qualities.filter(q => track.qualities.includes(q)) : track.qualities.length ? track.qualities : provider.qualities
-  if (order.length && track.qualities.length && !available.length) throw new Error('歌曲与音源没有共同支持的音质')
-  return playbackQualityCandidates(order, available, requested)
+  const available = [...new Set([...provider.qualities, ...track.qualities])]
+  const primary = playbackQualityCandidates(order, available, requested)
+  const full = playbackQualityCandidates(order, available, '')
+  const result: Array<string | undefined> = []
+  const seen = new Set<string>()
+  for (const quality of [...primary, ...full, ...order, ...track.qualities]) {
+    const key = quality || '__default__'
+    if (seen.has(key)) continue
+    seen.add(key)
+    result.push(quality)
+  }
+  return result.length ? result : [undefined]
 }
 /** Auto URL acquisition falls back too, so download and playback do not have conflicting rules. */
 export async function resolveTrackSource(track: Track, requestedQuality = '', signal?: AbortSignal): Promise<TrackSource> {
