@@ -315,9 +315,18 @@ async function ensureNativePlayer(): Promise<boolean> {
         ])
         return true
       })
-      .catch(() => false)
+      .catch((error) => {
+        logEvent(
+          'warn',
+          'PLAYER',
+          '原生播放器不可用，已回退 WebView 播放',
+          error instanceof Error ? error.message : String(error)
+        )
+        return false
+      })
   }
   nativePlayerActive = await nativePlayerCheck
+  if (!nativePlayerActive) settingsState.useNativePlayer = false
   return nativePlayerActive
 }
 
@@ -1013,21 +1022,35 @@ async function startPlayback(
         await Promise.race([aborted, (async () => {
           releasePlaybackSource()
           releaseAttachedSource = source.release
+          let nativeStarted = false
           if (nativePlayerActive) {
-            const result = await loadNativePlayer({
-              id: trackKey(track),
-              url: source.url,
-              fallbackUrl: source.fallbackUrl || undefined,
-              positionMs: Math.round(seekTo * 1000),
-              volume: playerState.volume,
-              playbackRate: Math.max(0.5, Math.min(2, Number(settingsState.playbackRate) || 1)),
-              playing: true
-            })
-            if (Number.isFinite(result?.durationMs) && result.durationMs! > 0) {
-              playerState.duration = result.durationMs! / 1000
+            try {
+              const result = await loadNativePlayer({
+                id: trackKey(track),
+                url: source.url,
+                fallbackUrl: source.fallbackUrl || undefined,
+                positionMs: Math.round(seekTo * 1000),
+                volume: playerState.volume,
+                playbackRate: Math.max(0.5, Math.min(2, Number(settingsState.playbackRate) || 1)),
+                playing: true
+              })
+              if (Number.isFinite(result?.durationMs) && result.durationMs! > 0) {
+                playerState.duration = result.durationMs! / 1000
+              }
+              awaitingLoad = false
+              nativeStarted = true
+            } catch (error) {
+              nativePlayerActive = false
+              void stopNativePlayer().catch(() => undefined)
+              logEvent(
+                'warn',
+                'PLAYER',
+                '原生播放器加载失败，本次会话改用 WebView 播放',
+                error instanceof Error ? error.message : String(error)
+              )
             }
-            awaitingLoad = false
-          } else {
+          }
+          if (!nativeStarted) {
             audio!.src = source.url
             applyPlaybackRate()
             onMetadata = () => {

@@ -525,7 +525,7 @@ async function resetSettings(): Promise<void> {
     autoSourceFallback: true,
     autoNextOnFailure: true,
     preloadNextTrack: true,
-    useNativePlayer: true
+    useNativePlayer: false
   })
 }
 </script>

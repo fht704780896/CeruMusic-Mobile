@@ -16,7 +16,7 @@ export interface NativePlayerProgress {
 
 interface NativePlayerPluginType {
   isAvailable(): Promise<{ available: boolean }>
-  load(options: {
+  loadSource(options: {
     id: string
     url: string
     fallbackUrl?: string
@@ -51,8 +51,8 @@ export function nativePlayerAvailable(): Promise<boolean> {
   return availability
 }
 
-export function loadNativePlayer(options: Parameters<NativePlayerPluginType['load']>[0]): Promise<{ durationMs?: number }> {
-  return NativePlayer.load(options)
+export function loadNativePlayer(options: Parameters<NativePlayerPluginType['loadSource']>[0]): Promise<{ durationMs?: number }> {
+  return NativePlayer.loadSource(options)
 }
 
 export function playNativePlayer(): Promise<void> {

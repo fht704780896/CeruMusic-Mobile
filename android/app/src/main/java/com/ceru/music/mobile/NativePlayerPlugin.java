@@ -3,6 +3,7 @@ package com.ceru.music.mobile;
 import android.content.Context;
 import android.os.Handler;
 import android.os.Looper;
+import android.util.Log;
 
 import androidx.media3.common.C;
 import androidx.media3.common.MediaItem;
@@ -60,12 +61,17 @@ public class NativePlayerPlugin extends Plugin {
 
         @Override
         public void onPlayerError(PlaybackException error) {
+            Log.e("NativePlayer", "playback error", error);
             synchronized (LOCK) {
                 // 主地址失败时静默回退一次；只有最终失败才向 JS 报 error。
                 if (pendingFallbackUrl != null && !fallbackUsed && player != null) {
                     fallbackUsed = true;
-                    applyMedia(pendingFallbackUrl);
-                    return;
+                    try {
+                        applyMedia(pendingFallbackUrl);
+                        return;
+                    } catch (Throwable retryError) {
+                        Log.e("NativePlayer", "fallback url failed", retryError);
+                    }
                 }
             }
             JSObject payload = new JSObject();
@@ -82,11 +88,15 @@ public class NativePlayerPlugin extends Plugin {
             NativePlayerPlugin plugin = activePlugin.get();
             ExoPlayer target = player;
             if (plugin != null && target != null && target.isPlaying()) {
-                JSObject payload = new JSObject();
-                payload.put("id", currentId);
-                payload.put("positionMs", target.getCurrentPosition());
-                payload.put("durationMs", durationMs(target));
-                plugin.notifyListeners("progress", payload);
+                try {
+                    JSObject payload = new JSObject();
+                    payload.put("id", currentId);
+                    payload.put("positionMs", target.getCurrentPosition());
+                    payload.put("durationMs", durationMs(target));
+                    plugin.notifyListeners("progress", payload);
+                } catch (Throwable error) {
+                    Log.w("NativePlayer", "progress event failed", error);
+                }
             }
             MAIN_HANDLER.postDelayed(this, PROGRESS_INTERVAL_MS);
         }
@@ -94,14 +104,18 @@ public class NativePlayerPlugin extends Plugin {
 
     @Override
     public void load() {
-        synchronized (LOCK) {
-            activePlugin = new WeakReference<>(this);
-            if (player != null && !listenerAttached) {
-                player.addListener(listener);
-                listenerAttached = true;
+        try {
+            synchronized (LOCK) {
+                activePlugin = new WeakReference<>(this);
+                if (player != null && !listenerAttached) {
+                    player.addListener(listener);
+                    listenerAttached = true;
+                }
+                MAIN_HANDLER.removeCallbacks(PROGRESS_RUNNER);
+                MAIN_HANDLER.post(PROGRESS_RUNNER);
             }
-            MAIN_HANDLER.removeCallbacks(PROGRESS_RUNNER);
-            MAIN_HANDLER.post(PROGRESS_RUNNER);
+        } catch (Throwable error) {
+            Log.e("NativePlayer", "plugin load failed", error);
         }
         super.load();
     }
@@ -113,135 +127,174 @@ public class NativePlayerPlugin extends Plugin {
         call.resolve(result);
     }
 
+    /** Renamed from load() so it can never collide with Capacitor's lifecycle load(). */
     @PluginMethod
-    public void load(PluginCall call) {
-        JSObject data = call.getData();
-        String url = data.optString("url", "");
-        if (url.isEmpty()) {
-            call.reject("missing url");
-            return;
-        }
-        String fallback = data.optString("fallbackUrl", "");
-        synchronized (LOCK) {
-            ensurePlayerLocked();
-            currentId = data.optString("id", "");
-            pendingFallbackUrl = fallback.isEmpty() ? null : fallback;
-            pendingPositionMs = longOption(data, "positionMs", 0L);
-            pendingVolume = clampVolume((float) doubleOption(data, "volume", 1.0));
-            pendingRate = (float) doubleOption(data, "playbackRate", 1.0);
-            if (pendingRate <= 0f) pendingRate = 1f;
-            pendingPlaying = data.optBoolean("playing", true);
-            fallbackUsed = false;
-            applyMedia(url);
-            JSObject result = new JSObject();
-            result.put("durationMs", player == null ? 0L : durationMs(player));
-            call.resolve(result);
+    public void loadSource(PluginCall call) {
+        try {
+            JSObject data = call.getData();
+            String url = data.optString("url", "");
+            if (url.isEmpty()) {
+                call.reject("missing url");
+                return;
+            }
+            String fallback = data.optString("fallbackUrl", "");
+            synchronized (LOCK) {
+                ensurePlayerLocked();
+                currentId = data.optString("id", "");
+                pendingFallbackUrl = fallback.isEmpty() ? null : fallback;
+                pendingPositionMs = longOption(data, "positionMs", 0L);
+                pendingVolume = clampVolume((float) doubleOption(data, "volume", 1.0));
+                pendingRate = (float) doubleOption(data, "playbackRate", 1.0);
+                if (pendingRate <= 0f) pendingRate = 1f;
+                pendingPlaying = data.optBoolean("playing", true);
+                fallbackUsed = false;
+                applyMedia(url);
+                Log.i("NativePlayer", "loaded " + currentId);
+                JSObject result = new JSObject();
+                result.put("durationMs", player == null ? 0L : durationMs(player));
+                call.resolve(result);
+            }
+        } catch (Throwable error) {
+            Log.e("NativePlayer", "loadSource failed", error);
+            call.reject("native player load failed: " + error.getMessage());
         }
     }
 
     @PluginMethod
     public void play(PluginCall call) {
-        synchronized (LOCK) {
-            pendingPlaying = true;
-            if (player != null) player.setPlayWhenReady(true);
+        try {
+            synchronized (LOCK) {
+                pendingPlaying = true;
+                if (player != null) player.setPlayWhenReady(true);
+            }
+            emitState();
+            call.resolve();
+        } catch (Throwable error) {
+            rejectSafely(call, "play failed", error);
         }
-        emitState();
-        call.resolve();
     }
 
     @PluginMethod
     public void pause(PluginCall call) {
-        synchronized (LOCK) {
-            pendingPlaying = false;
-            if (player != null) player.setPlayWhenReady(false);
+        try {
+            synchronized (LOCK) {
+                pendingPlaying = false;
+                if (player != null) player.setPlayWhenReady(false);
+            }
+            emitState();
+            call.resolve();
+        } catch (Throwable error) {
+            rejectSafely(call, "pause failed", error);
         }
-        emitState();
-        call.resolve();
     }
 
     @PluginMethod
     public void seek(PluginCall call) {
-        long position = longOption(call.getData(), "positionMs", 0L);
-        synchronized (LOCK) {
-            pendingPositionMs = position;
-            if (player != null) player.seekTo(position);
+        try {
+            long position = longOption(call.getData(), "positionMs", 0L);
+            synchronized (LOCK) {
+                pendingPositionMs = position;
+                if (player != null) player.seekTo(position);
+            }
+            call.resolve();
+        } catch (Throwable error) {
+            rejectSafely(call, "seek failed", error);
         }
-        call.resolve();
     }
 
     @PluginMethod
     public void setVolume(PluginCall call) {
-        float volume = clampVolume((float) doubleOption(call.getData(), "volume", 1.0));
-        synchronized (LOCK) {
-            pendingVolume = volume;
-            if (player != null) player.setVolume(volume);
+        try {
+            float volume = clampVolume((float) doubleOption(call.getData(), "volume", 1.0));
+            synchronized (LOCK) {
+                pendingVolume = volume;
+                if (player != null) player.setVolume(volume);
+            }
+            call.resolve();
+        } catch (Throwable error) {
+            rejectSafely(call, "setVolume failed", error);
         }
-        call.resolve();
     }
 
     @PluginMethod
     public void setPlaybackRate(PluginCall call) {
-        float rate = (float) doubleOption(call.getData(), "rate", 1.0);
-        if (rate <= 0f) rate = 1f;
-        synchronized (LOCK) {
-            pendingRate = rate;
-            if (player != null) player.setPlaybackParameters(new PlaybackParameters(rate));
+        try {
+            float rate = (float) doubleOption(call.getData(), "rate", 1.0);
+            if (rate <= 0f) rate = 1f;
+            synchronized (LOCK) {
+                pendingRate = rate;
+                if (player != null) player.setPlaybackParameters(new PlaybackParameters(rate));
+            }
+            call.resolve();
+        } catch (Throwable error) {
+            rejectSafely(call, "setPlaybackRate failed", error);
         }
-        call.resolve();
     }
 
     @PluginMethod
     public void stop(PluginCall call) {
-        synchronized (LOCK) {
-            if (player != null) {
-                if (listenerAttached) {
-                    player.removeListener(listener);
-                    listenerAttached = false;
+        try {
+            synchronized (LOCK) {
+                if (player != null) {
+                    if (listenerAttached) {
+                        player.removeListener(listener);
+                        listenerAttached = false;
+                    }
+                    player.release();
+                    player = null;
                 }
-                player.release();
-                player = null;
+                currentId = "";
+                pendingFallbackUrl = null;
+                pendingPositionMs = 0L;
+                fallbackUsed = false;
+                activePlugin.clear();
             }
-            currentId = "";
-            pendingFallbackUrl = null;
-            pendingPositionMs = 0L;
-            fallbackUsed = false;
-            activePlugin.clear();
+            MAIN_HANDLER.removeCallbacks(PROGRESS_RUNNER);
+            call.resolve();
+        } catch (Throwable error) {
+            rejectSafely(call, "stop failed", error);
         }
-        MAIN_HANDLER.removeCallbacks(PROGRESS_RUNNER);
-        call.resolve();
     }
 
     @PluginMethod
     public void getState(PluginCall call) {
-        JSObject result = new JSObject();
-        ExoPlayer target = player;
-        if (target == null) {
-            result.put("playing", false);
-            result.put("positionMs", 0L);
-            result.put("durationMs", 0L);
-            result.put("loading", false);
-            result.put("bufferMs", 0L);
-        } else {
-            int state = target.getPlaybackState();
-            result.put("playing", target.isPlaying());
-            result.put("positionMs", target.getCurrentPosition());
-            result.put("durationMs", durationMs(target));
-            result.put("loading", state == Player.STATE_BUFFERING || state == Player.STATE_IDLE);
-            result.put("bufferMs", Math.max(0L, target.getBufferedPosition() - target.getCurrentPosition()));
+        try {
+            JSObject result = new JSObject();
+            ExoPlayer target = player;
+            if (target == null) {
+                result.put("playing", false);
+                result.put("positionMs", 0L);
+                result.put("durationMs", 0L);
+                result.put("loading", false);
+                result.put("bufferMs", 0L);
+            } else {
+                int state = target.getPlaybackState();
+                result.put("playing", target.isPlaying());
+                result.put("positionMs", target.getCurrentPosition());
+                result.put("durationMs", durationMs(target));
+                result.put("loading", state == Player.STATE_BUFFERING || state == Player.STATE_IDLE);
+                result.put("bufferMs", Math.max(0L, target.getBufferedPosition() - target.getCurrentPosition()));
+            }
+            call.resolve(result);
+        } catch (Throwable error) {
+            rejectSafely(call, "getState failed", error);
         }
-        call.resolve(result);
     }
 
     @Override
     protected void handleOnDestroy() {
-        synchronized (LOCK) {
-            if (activePlugin.get() == this) {
-                activePlugin.clear();
-                if (player != null && listenerAttached) {
-                    player.removeListener(listener);
-                    listenerAttached = false;
+        try {
+            synchronized (LOCK) {
+                if (activePlugin.get() == this) {
+                    activePlugin.clear();
+                    if (player != null && listenerAttached) {
+                        player.removeListener(listener);
+                        listenerAttached = false;
+                    }
                 }
             }
+        } catch (Throwable error) {
+            Log.w("NativePlayer", "destroy cleanup failed", error);
         }
         // Activity 重建不能释放播放器，这里只摘掉旧 Bridge 的监听器。
         super.handleOnDestroy();
@@ -273,17 +326,29 @@ public class NativePlayerPlugin extends Plugin {
     }
 
     private static void emitState() {
-        NativePlayerPlugin plugin = activePlugin.get();
-        ExoPlayer target = player;
-        if (plugin == null || target == null) return;
-        int state = target.getPlaybackState();
-        JSObject payload = new JSObject();
-        payload.put("id", currentId);
-        payload.put("playing", target.isPlaying());
-        payload.put("loading", state == Player.STATE_BUFFERING || state == Player.STATE_IDLE);
-        payload.put("positionMs", target.getCurrentPosition());
-        payload.put("durationMs", durationMs(target));
-        plugin.notifyListeners("stateChanged", payload);
+        try {
+            NativePlayerPlugin plugin = activePlugin.get();
+            ExoPlayer target = player;
+            if (plugin == null || target == null) return;
+            int state = target.getPlaybackState();
+            JSObject payload = new JSObject();
+            payload.put("id", currentId);
+            payload.put("playing", target.isPlaying());
+            payload.put("loading", state == Player.STATE_BUFFERING || state == Player.STATE_IDLE);
+            payload.put("positionMs", target.getCurrentPosition());
+            payload.put("durationMs", durationMs(target));
+            plugin.notifyListeners("stateChanged", payload);
+        } catch (Throwable error) {
+            Log.w("NativePlayer", "state event failed", error);
+        }
+    }
+
+    private static void rejectSafely(PluginCall call, String message, Throwable error) {
+        Log.e("NativePlayer", message, error);
+        try {
+            call.reject(message + ": " + error.getMessage());
+        } catch (Throwable ignored) {
+        }
     }
 
     private static long durationMs(Player target) {

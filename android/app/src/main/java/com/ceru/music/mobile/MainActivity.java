@@ -122,7 +122,13 @@ public class MainActivity extends BridgeActivity {
         registerPlugin(SecretStorePlugin.class);
         registerPlugin(SyncHttpPlugin.class);
         registerPlugin(SyncKeepAlivePlugin.class);
-        registerPlugin(NativePlayerPlugin.class);
+        try {
+            registerPlugin(NativePlayerPlugin.class);
+        } catch (Throwable error) {
+            // Media3 may be unavailable on a partially updated install. Never let an
+            // optional playback engine prevent the app from starting.
+            Log.e("CeruMusic", "NativePlayer plugin disabled", error);
+        }
         super.onCreate(savedInstanceState);
 
         // 本机缓存代理走 http://127.0.0.1，允许页面（https://localhost）加载它

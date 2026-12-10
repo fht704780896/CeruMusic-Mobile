@@ -85,7 +85,7 @@ export const settingsState = reactive<AppSettings>({
   autoSourceFallback: true,
   autoNextOnFailure: true,
   preloadNextTrack: true,
-  useNativePlayer: true,
+  useNativePlayer: false,
   swipePlayer: true,
   swipeTabs: true,
   systemLyrics: true,
@@ -97,7 +97,7 @@ export const settingsState = reactive<AppSettings>({
   islandCompat: false,
   downloadQuality: '',
   downloadConcurrency: 2,
-  version: 3
+  version: 4
 })
 
 /** Only copy known keys with the same primitive type as their defaults. */
@@ -133,6 +133,11 @@ export function restoreSettings(): void {
           // requested exclusive focus and could pause immediately when it was denied.
           saved.allowAudioMix = true
           saved.version = 3
+        }
+        if (typeof saved.version !== 'number' || saved.version < 4) {
+          // v4 disables the native player until its Android build is verified on device.
+          saved.useNativePlayer = false
+          saved.version = 4
         }
         // 旧版本只有歌词字体；升级后沿用为全局字体
         if (!saved.fontFamily && typeof saved.lyricFont === 'string') {
