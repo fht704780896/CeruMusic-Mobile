@@ -7,6 +7,8 @@ export interface HttpRequestOptions {
   /** Only string bodies are supported by the native bridge. */
   body?: string
   responseType?: 'json' | 'text'
+  /** Web requests are truly cancelled on timeout; native bridge calls ignore it. */
+  signal?: AbortSignal
 }
 
 export interface HttpResponse {
@@ -20,6 +22,7 @@ export interface HttpResponse {
  */
 export async function httpRequest(options: HttpRequestOptions): Promise<HttpResponse> {
   if (Capacitor.isNativePlatform()) {
+    if (options.signal?.aborted) throw new DOMException('请求已取消', 'AbortError')
     const response = await CapacitorHttp.request({
       url: options.url,
       method: options.method ?? 'GET',
@@ -41,7 +44,8 @@ export async function httpRequest(options: HttpRequestOptions): Promise<HttpResp
   const response = await fetch(options.url, {
     method: options.method ?? 'GET',
     headers: options.headers,
-    body: options.body
+    body: options.body,
+    signal: options.signal
   })
   const text = await response.text()
   let data: any = text

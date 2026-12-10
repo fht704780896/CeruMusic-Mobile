@@ -1,5 +1,6 @@
 import { SurfaceSession } from '@shiqianjiang/ceru-plugin-core/surface'
 import type { PluginManifest, SurfaceDeclaration, JsonValue } from '@shiqianjiang/ceru-plugin-sdk'
+import { loadCatalogText } from './sandbox'
 
 export interface AccountSurfaceSpec { pluginId: string; accountId: string; title: string; manifest: PluginManifest; surface: SurfaceDeclaration; code?: string; resources: Record<string, any> }
 export interface AccountSurfaceEvent { pluginId: string; surfaceId: string; type: string; state?: any }
@@ -12,7 +13,11 @@ function base64(text: string): string { const bytes = new TextEncoder().encode(t
 /** Browser equivalent of the official Node surface-document helper, same sandbox policy. */
 export async function createAccountSurfaceDocument(spec: AccountSurfaceSpec, generation: string): Promise<{ html: string; init: any }> {
   if (spec.surface.kind !== 'web' || !spec.code) throw new Error('登录界面没有可用的 Web 模块')
-  runtime ??= Promise.all(['/compat.js', '/plugin-runtime/sandbox.js', '/plugin-runtime/catalog.json'].map(async url => { const r = await fetch(url); if (!r.ok) throw new Error('登录运行时加载失败'); return r.text() })).catch(error => { runtime = undefined; throw error })
+  runtime ??= Promise.all([
+    fetch('/compat.js').then(r => { if (!r.ok) throw new Error('登录运行时加载失败'); return r.text() }),
+    fetch('/plugin-runtime/sandbox.js').then(r => { if (!r.ok) throw new Error('登录运行时加载失败'); return r.text() }),
+    loadCatalogText()
+  ]).catch(error => { runtime = undefined; throw error })
   const [compat, sandbox, catalog] = await runtime
   const script = (code: string) => `<script src="data:text/javascript;base64,${base64(code)}"></script>`
   return { html: '<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">' +

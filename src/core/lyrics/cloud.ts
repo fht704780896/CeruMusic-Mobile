@@ -1,4 +1,5 @@
 import { requestRemote } from '../plugin/network'
+import { idb } from '../storage/idb'
 import type { Track } from '../track'
 import type { LyricLine } from '../playback/player'
 
@@ -19,6 +20,7 @@ const QQ_USER_AGENT =
 const NETEASE_USER_AGENT = QQ_USER_AGENT
 const NETEASE_REFERER = 'https://music.163.com/'
 const MIN_SCORE = 55
+const LYRIC_CACHE_PREFIX = 'lyrics.'
 const lyricCache = new Map<string, CloudLyricsResult | null>()
 
 interface ParsedLine {
@@ -195,9 +197,9 @@ async function fetchLrcLib(track: Track): Promise<CloudLyricsResult[]> {
   const exact = new URLSearchParams({ track_name: title })
   if (track.artist) exact.set('artist_name', track.artist)
   attempts.push(exact)
+  // One broad fallback is enough; a third title-only query mostly repeats this one.
   const query = [title, track.artist].filter(Boolean).join(' ')
   attempts.push(new URLSearchParams({ q: query }))
-  if (track.artist) attempts.push(new URLSearchParams({ track_name: title }))
 
   const seen = new Set<string>()
   for (const params of attempts) {
@@ -396,7 +398,16 @@ export async function matchCloudLyrics(
   force = false
 ): Promise<CloudLyricsResult | null> {
   const key = `${track.pluginId}:${track.providerId}:${track.id}:${track.title}:${track.artist}`
-  if (!force && lyricCache.has(key)) return lyricCache.get(key) ?? null
+  if (!force) {
+    if (lyricCache.has(key)) return lyricCache.get(key) ?? null
+    try {
+      const cached = await idb.get<CloudLyricsResult | null>('kv', LYRIC_CACHE_PREFIX + key)
+      if (cached !== undefined) {
+        lyricCache.set(key, cached)
+        return cached
+      }
+    } catch {}
+  }
 
   const hasCjk = /[\u3400-\u9fff]/.test(`${track.title} ${track.artist}`)
   const settled = await Promise.allSettled([
@@ -419,5 +430,7 @@ export async function matchCloudLyrics(
     const oldest = lyricCache.keys().next().value
     if (oldest) lyricCache.delete(oldest)
   }
+  // Persist both hits and misses so retries after a restart do not refetch.
+  void idb.set('kv', LYRIC_CACHE_PREFIX + key, best).catch(() => undefined)
   return best
 }

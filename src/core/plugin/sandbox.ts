@@ -15,12 +15,25 @@ interface PendingCall {
 }
 
 let catalogPromise: Promise<any> | undefined
+let catalogTextPromise: Promise<string> | undefined
 let workerRuntimePromise: Promise<string[]> | undefined
 
-function loadCatalog(): Promise<any> {
-  catalogPromise ??= fetch('/plugin-runtime/catalog.json').then((response) => {
+/** Shared by sandbox and account surfaces so the 1.1 MB catalogue is fetched once. */
+export function loadCatalogText(): Promise<string> {
+  catalogTextPromise ??= fetch('/plugin-runtime/catalog.json').then((response) => {
     if (!response.ok) throw new Error('插件目录加载失败')
-    return response.json()
+    return response.text()
+  }).catch((error) => {
+    catalogTextPromise = undefined
+    throw error
+  })
+  return catalogTextPromise
+}
+
+function loadCatalog(): Promise<any> {
+  catalogPromise ??= loadCatalogText().then((text) => JSON.parse(text)).catch((error) => {
+    catalogPromise = undefined
+    throw error
   })
   return catalogPromise
 }

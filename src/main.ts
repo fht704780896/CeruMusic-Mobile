@@ -1,15 +1,11 @@
 import './shims/buffer'
-import '@ionic/vue/css/core.css'
-import '@ionic/vue/css/normalize.css'
-import '@ionic/vue/css/structure.css'
-import '@ionic/vue/css/typography.css'
-import '@ionic/vue/css/padding.css'
-import '@ionic/vue/css/flex-utils.css'
-import '@ionic/vue/css/display.css'
+import '@ionic/core/css/core.css'
+import '@ionic/core/css/normalize.css'
+import '@ionic/core/css/structure.css'
 import './styles/main.css'
 import { createApp } from 'vue'
 import { createPinia } from 'pinia'
-import { IonicVue } from '@ionic/vue'
+import { defineCustomElement as defineIonApp } from '@ionic/core/components/ion-app.js'
 import App from './App.vue'
 import router from './router'
 import * as pluginManager from './core/plugin/manager'
@@ -42,7 +38,9 @@ if (import.meta.env.DEV) {
 
 const app = createApp(App)
 app.use(createPinia())
-app.use(IonicVue, { mode: 'md' })
+// Only the root <ion-app> shell is needed; defining the single custom element
+// avoids registering every Ionic component from the monolithic @ionic/vue bundle.
+defineIonApp()
 app.use(router)
 app.mount('#app')
 startAutoSyncScheduler()

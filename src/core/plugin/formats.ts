@@ -1,8 +1,8 @@
 import { readPluginArtifact } from '@shiqianjiang/ceru-plugin-core'
 import { sha256Hex } from '../storage/idb'
-import { knownCatalogManifests } from './catalogManifests'
+// Manifest tables are only needed while importing a plugin; load them on demand
+// so the first paint does not carry ~127 KB of catalogue data.
 import { inspectLxPlugin } from './lx'
-import { adaptMusicFreeCode, musicFreeSnapshots } from './musicfree'
 
 export type PluginFormat = 'ceru' | 'lx' | 'musicfree'
 export type ImportFormat = PluginFormat | 'auto'
@@ -46,26 +46,30 @@ export async function preparePluginSource(
 
   if (format === 'ceru') {
     if (inspectLxPlugin(code)) throw new Error('所选格式为澜音 v2，但文件是洛雪 LX 脚本')
+    const { knownCatalogManifests } = await import('./catalogManifests')
     const hash = await sha256Hex(code)
     if (!/\bexports\s*\.\s*manifest\s*=/.test(code) && !knownCatalogManifests[hash]) {
       throw new Error('所选格式为澜音 v2，但文件没有声明 exports.manifest')
     }
-    return normalizeCeru(code, hash)
+    return normalizeCeru(code, knownCatalogManifests[hash])
   }
 
   if (format === 'musicfree') {
     if (/\bexports\s*\.\s*manifest\s*=/.test(code)) throw new Error('所选格式为 MusicFree，但文件是澜音 v2 插件')
     if (inspectLxPlugin(code)) throw new Error('所选格式为 MusicFree，但文件是洛雪 LX 脚本')
+    const { adaptMusicFreeCode, musicFreeSnapshots } = await import('./musicfree')
     const hash = await sha256Hex(code)
     const prepared = await adaptMusicFreeCode(code, musicFreeSnapshots[hash], options.sourceName, options.version)
     if (!prepared) throw new Error('所选格式为 MusicFree，但文件没有可读取的 platform/version 导出')
     return prepared
   }
 
+  const { knownCatalogManifests } = await import('./catalogManifests')
+  const { adaptMusicFreeCode, musicFreeSnapshots } = await import('./musicfree')
   const hash = await sha256Hex(code)
   const knownMusicFree = musicFreeSnapshots[hash]
   if (knownMusicFree) return (await adaptMusicFreeCode(code, knownMusicFree, options.sourceName, options.version))!
-  if (knownCatalogManifests[hash]) return normalizeCeru(code, hash)
+  if (knownCatalogManifests[hash]) return normalizeCeru(code, knownCatalogManifests[hash])
   // A declared Ceru or LX file must never be reinterpreted as an unknown
   // MusicFree script merely because its URL ends in .js.
   const declaredCeru = /\bexports\s*\.\s*manifest\s*=/.test(code)
@@ -75,8 +79,7 @@ export async function preparePluginSource(
   return (await adaptMusicFreeCode(code, undefined, options.sourceName, options.version)) || code
 }
 
-function normalizeCeru(code: string, hash: string): string {
-  const manifest = knownCatalogManifests[hash]
+function normalizeCeru(code: string, manifest?: any): string {
   if (!manifest) return code
   return 'exports.manifest = ' + JSON.stringify(manifest) + ';\n' +
     'exports.activate = function(core) {\nvar compatExports = {}; var compatModule = { exports: compatExports };\n' +

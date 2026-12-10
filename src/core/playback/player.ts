@@ -85,6 +85,8 @@ let saveTimer: ReturnType<typeof setTimeout> | null = null
 let wakeLock: any = null
 let lastProgressSync = 0
 let loadTimer: ReturnType<typeof setTimeout> | null = null
+/** 连续自动跳歌次数；整队列表都不可播时停下，避免一首接一首无限循环。 */
+let failureSkipCount = 0
 
 function clearLoadTimer(): void {
   if (loadTimer) {
@@ -384,16 +386,6 @@ export function initPlayer(): void {
   audio.addEventListener('seeking', resetClock)
   audio.addEventListener('seeked', resetClock)
   audio.addEventListener('ratechange', resetClock)
-  // 缓冲时冻结歌词时钟，恢复播放后再校准，避免歌词跑到声音前面。
-  audio.addEventListener('waiting', () => {
-    stopClock()
-    resetClock()
-  })
-  audio.addEventListener('playing', startClock)
-  audio.addEventListener('ended', stopClock)
-  audio.addEventListener('error', () => {
-    awaitingLoad = false
-  })
   audio.addEventListener('durationchange', () => {
     if (!audio || awaitingLoad) return
     playerState.duration = Number.isFinite(audio.duration) ? audio.duration : playerState.duration
@@ -407,9 +399,13 @@ export function initPlayer(): void {
         : 0
   })
   audio.addEventListener('waiting', () => {
+    // 缓冲时冻结歌词时钟，恢复播放后再校准，避免歌词跑到声音前面。
+    stopClock()
+    resetClock()
     playerState.loading = true
   })
   audio.addEventListener('playing', () => {
+    startClock()
     clearLoadTimer()
     playerState.loading = false
     playerState.error = ''
@@ -419,9 +415,11 @@ export function initPlayer(): void {
     playerState.loading = false
   })
   audio.addEventListener('ended', () => {
+    stopClock()
     void handleEnded()
   })
   audio.addEventListener('error', () => {
+    awaitingLoad = false
     playerState.loading = false
     if (!audio?.src || startPending) return
     const track = currentTrack()
@@ -436,7 +434,23 @@ export function initPlayer(): void {
         }
       } catch { /* The owning source may have been disabled meanwhile. */ }
     }
-    playerState.error = '音频加载失败，请尝试切换音质或音源'
+    const message = '音频加载失败，请尝试切换音质或音源'
+    if (track) {
+      const detail = audio?.error
+        ? `MediaError code=${audio.error.code} ${audio.error.message || ''}`
+        : ''
+      void recoverFromFailure(
+        track,
+        new Error(detail ? `${message}（${detail}）` : message),
+        resolveToken,
+        new Set([sourceKey(track)]),
+        new Set(),
+        playerState.currentTime,
+        true
+      ).catch(() => {})
+      return
+    }
+    playerState.error = message
     playerState.playing = false
     logEvent(
       'error',
@@ -559,6 +573,82 @@ async function findFallbackTrack(track: Track, attempted: Set<string>, searched:
   return null
 }
 
+/** 播放失败后的恢复顺序：先换源，再按设置跳到下一首；返回 true 表示已有后续播放任务。 */
+async function recoverFromFailure(
+  track: Track,
+  error: unknown,
+  token: number,
+  attempted: Set<string>,
+  searched: Set<string>,
+  seekTo: number,
+  allowFallback: boolean
+): Promise<boolean> {
+  if (token !== resolveToken) return true
+  detachAudioSource()
+  playerState.loading = false
+  playerState.playing = false
+  if (allowFallback && settingsState.autoSourceFallback) {
+    playerState.loading = true
+    let fallback: Track | null = null
+    try {
+      fallback = await findFallbackTrack(track, attempted, searched)
+    } catch { /* 换源探测失败不应挡住自动跳歌 */ }
+    if (token !== resolveToken) return true
+    if (fallback) {
+      const index = playerState.queue.findIndex(
+        (item) => item.id === track.id && item.providerId === track.providerId
+      )
+      if (index >= 0) playerState.queue[index] = fallback
+      logEvent(
+        'warn',
+        'PLAYER',
+        `「${track.title}」播放失败，已切换到 ${sourceLabel(fallback)}`,
+        `原来源：${sourceLabel(track)} → ${sourceLabel(fallback)}`
+      )
+      notify(`「${track.title}」播放失败，已切换到 ${sourceLabel(fallback)}`)
+      persist()
+      try {
+        await startPlayback(fallback, seekTo, true, undefined, attempted, searched)
+      } catch { /* 新来源的失败由它自己的恢复流程处理 */ }
+      return true
+    }
+    playerState.loading = false
+  }
+  if (await advanceAfterFailure(track, token)) return true
+  playerState.error = error instanceof Error ? error.message : String(error || '播放失败')
+  logEvent(
+    'error',
+    'PLAYER',
+    `播放失败：${track.title} / ${track.artist}`,
+    `音源：${track.providerName}\n${error instanceof Error ? error.stack || error.message : String(error)}`
+  )
+  return false
+}
+
+/** 没有可切换音源时接着播放下一首；整队列都失败过就停在最后一首并报错。 */
+async function advanceAfterFailure(track: Track, token: number): Promise<boolean> {
+  if (!settingsState.autoNextOnFailure || token !== resolveToken) return false
+  const total = playerState.queue.length
+  if (total < 2 || failureSkipCount >= total - 1) return false
+  const index = nextIndex(1)
+  if (index < 0 || index === playerState.index) return false
+  failureSkipCount += 1
+  playerState.index = index
+  playerState.error = ''
+  persist()
+  logEvent(
+    'warn',
+    'PLAYER',
+    `「${track.title}」播放失败且无可切换音源，自动播放下一首`,
+    `下一首：${playerState.queue[index].title}`
+  )
+  notify(`「${track.title}」播放失败，已自动播放下一首`)
+  try {
+    await startPlayback(playerState.queue[index], 0, true)
+  } catch { /* 下一首的失败由它自己的恢复流程处理 */ }
+  return true
+}
+
 async function startPlayback(
   track: Track,
   seekTo = 0,
@@ -608,6 +698,7 @@ async function startPlayback(
       if (token !== resolveToken) return
       playerState.resolvedQuality = quality || ''
       const controller = new AbortController(); playbackController = controller
+      let onMetadata: (() => void) | undefined
       let rejectAbort: (reason: unknown) => void = () => {}
       const aborted = new Promise<never>((_resolve, reject) => { rejectAbort = reject })
       const onAbort = () => rejectAbort(controller.signal.reason || new Error('播放已取消'))
@@ -624,12 +715,13 @@ async function startPlayback(
           releasePlaybackSource()
           releaseAttachedSource = release
           audio!.src = url; applyPlaybackRate()
-          audio!.addEventListener('loadedmetadata', () => {
+          onMetadata = () => {
             if (token !== resolveToken || controller.signal.aborted) return
             awaitingLoad = false
             if (seekTo > 0) { try { audio!.currentTime = seekTo } catch {} }
             resetClock()
-          }, { once:true })
+          }
+          audio!.addEventListener('loadedmetadata', onMetadata, { once:true })
           try { await audio!.play() }
           catch (error) {
             controller.signal.throwIfAborted()
@@ -643,6 +735,9 @@ async function startPlayback(
         if (index > 0) notify(`自动音质已回落至${qualityLabel(playerState.resolvedQuality)}`)
         break
       } catch (error) {
+        // A failed attempt never reaches metadata; drop its listener so retries do not accumulate closures.
+        if (onMetadata) audio?.removeEventListener('loadedmetadata', onMetadata)
+        onMetadata = undefined
         if (token !== resolveToken) return
         controller.abort(); detachAudioSource()
         if (index === qualities.length - 1) throw error
@@ -658,6 +753,7 @@ async function startPlayback(
     if (token !== resolveToken) return
     clearLoadTimer()
     startPending = false
+    failureSkipCount = 0
     playerState.playing = true
     playerState.loading = false
     playerState.error = ''
@@ -673,42 +769,15 @@ async function startPlayback(
     if (token !== resolveToken) return
     clearLoadTimer()
     startPending = false
-    detachAudioSource()
-    playerState.loading = false
-    playerState.playing = false
-    if (allowFallback && settingsState.autoSourceFallback) {
-      playerState.loading = true
-      const fallback = await findFallbackTrack(track, attempted, searched)
-      if (token === resolveToken && fallback) {
-        const index = playerState.queue.findIndex(
-          (item) => item.id === track.id && item.providerId === track.providerId
-        )
-        if (index >= 0) playerState.queue[index] = fallback
-        logEvent(
-          'warn',
-          'PLAYER',
-          `「${track.title}」播放失败，已切换到 ${sourceLabel(fallback)}`,
-          `原来源：${sourceLabel(track)} → ${sourceLabel(fallback)}`
-        )
-        notify(`「${track.title}」播放失败，已切换到 ${sourceLabel(fallback)}`)
-        persist()
-        await startPlayback(fallback, seekTo, true, undefined, attempted, searched)
-        return
-      }
-      playerState.loading = false
+    if (await recoverFromFailure(track, error, token, attempted, searched, seekTo, allowFallback)) {
+      return
     }
-    playerState.error = error?.message ?? '播放失败'
-    logEvent(
-      'error',
-      'PLAYER',
-      `播放失败：${track.title} / ${track.artist}`,
-      `音源：${track.providerName}\n${error?.stack || error?.message || error}`
-    )
     throw error
   }
 }
 
 export async function playTracks(tracks: Track[], index = 0): Promise<void> {
+  failureSkipCount = 0
   playerState.queue = [...tracks]
   playerState.index = Math.max(0, Math.min(index, tracks.length - 1))
   playerState.currentTime = 0
@@ -717,6 +786,7 @@ export async function playTracks(tracks: Track[], index = 0): Promise<void> {
 }
 
 export async function playTrack(track: Track, queue?: Track[]): Promise<void> {
+  failureSkipCount = 0
   if (queue) {
     const index = queue.findIndex(
       (item) => item.id === track.id && item.providerId === track.providerId
@@ -882,7 +952,7 @@ export function setQuality(quality: string): void {
   const track = currentTrack()
   if (!track) return
   if (playerState.playing || startPending || playerState.loading) {
-    void startPlayback(track, startPending ? pendingStartSeek : playerState.currentTime)
+    void startPlayback(track, startPending ? pendingStartSeek : playerState.currentTime).catch(() => {})
   } else if (audio?.getAttribute('src')) {
     // Keep the current position, but reload when playback resumes.
     reloadRequired = true
@@ -910,6 +980,7 @@ function nextIndex(step: number): number {
 }
 
 export async function next(): Promise<void> {
+  failureSkipCount = 0
   const index = nextIndex(1)
   if (index < 0) return
   if (index === playerState.index && playerState.mode === 'order') return
@@ -919,6 +990,7 @@ export async function next(): Promise<void> {
 }
 
 export async function previous(): Promise<void> {
+  failureSkipCount = 0
   if (playerState.currentTime > 4) {
     seek(0)
     return
@@ -971,7 +1043,7 @@ export function removeFromQueue(index: number): void {
       stopBackgroundAudio()
     } else {
       playerState.index = Math.min(playerState.index, playerState.queue.length - 1)
-      void startPlayback(playerState.queue[playerState.index])
+      void startPlayback(playerState.queue[playerState.index]).catch(() => {})
     }
   }
   persist()

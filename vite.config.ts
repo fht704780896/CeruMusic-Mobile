@@ -6,7 +6,13 @@ import { fileURLToPath, URL } from 'node:url'
 const pkg = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf-8'))
 
 export default defineConfig({
-  plugins: [vue()],
+  plugins: [
+    vue({
+      template: {
+        compilerOptions: { isCustomElement: (tag) => tag === 'ion-app' }
+      }
+    })
+  ],
   define: {
     __APP_VERSION__: JSON.stringify(pkg.version)
   },
@@ -29,7 +35,19 @@ export default defineConfig({
   build: {
     target: 'chrome87',
     minify: 'esbuild',
-    chunkSizeWarningLimit: 2000
+    chunkSizeWarningLimit: 900,
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          if (!id.includes('node_modules')) return
+          if (/[\\/]@ionic[\\/]|[\\/]ionicons[\\/]/.test(id)) return 'ionic'
+          // Keep crypto with the plugin SDK: splitting them created a circular chunk.
+          if (/[\\/]@shiqianjiang[\\/]|[\\/]acorn[\\/]|[\\/]ajv[\\/]|[\\/]crypto-js[\\/]|[\\/]@noble[\\/]/.test(id))
+            return 'plugin-sdk'
+          if (/[\\/]vue[\\/]|[\\/]@vue[\\/]|[\\/]pinia[\\/]/.test(id)) return 'vue'
+        }
+      }
+    }
   },
   server: {
     port: 5180

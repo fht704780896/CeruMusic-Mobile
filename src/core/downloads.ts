@@ -6,6 +6,7 @@ import { settingsState } from './settings'
 import { qualityLabel } from './quality'
 import type { Track } from './track'
 import { Downloader, type DownloadProgressEvent } from './native/plugins'
+import { idb } from './storage/idb'
 
 type DownloadStatus = 'queued' | 'downloading' | 'completed' | 'failed' | 'cancelled'
 
@@ -29,6 +30,9 @@ export interface DownloadTask {
 const STORAGE_KEY = 'ceru.downloads.v1'
 const DEFAULT_CONCURRENT = 2
 const AUDIO_EXTENSIONS = ['mp3', 'flac', 'm4a', 'aac', 'ogg', 'opus', 'wav', 'wma']
+/** Web downloads keep their bytes in IndexedDB so a reload can restore offline playback. */
+const BLOB_KEY_PREFIX = 'download.blob.'
+const controllers = new Map<string, AbortController>()
 
 export const downloadState = reactive({
   tasks: [] as DownloadTask[],
@@ -101,7 +105,11 @@ function extensionFromUrl(url: string): string {
 }
 
 /** Expands the desktop-style %t/%s/%a/%u/%q/%d filename template. */
-export function formatDownloadTemplate(template: string, track: Track, quality: string): string {
+export function formatDownloadTemplate(
+  template: string,
+  track: Pick<Track, 'title' | 'artist' | 'album' | 'providerName' | 'providerId'>,
+  quality: string
+): string {
   const date = new Date()
   const day = [
     date.getFullYear(),
@@ -160,6 +168,7 @@ export async function initDownloads(): Promise<void> {
       task.error = '上次下载被中断'
     }
   }
+  if (!Capacitor.isNativePlatform()) await restoreWebBlobs()
   if (Capacitor.isNativePlatform() && !listenerReady) {
     listenerReady = true
     void Downloader.addListener('progress', (event: DownloadProgressEvent) => {
@@ -173,6 +182,23 @@ export async function initDownloads(): Promise<void> {
   }
   persist()
   void verifyFiles()
+}
+
+/** Blob URLs cannot survive a reload; rebuild them from IndexedDB or mark the record stale. */
+async function restoreWebBlobs(): Promise<void> {
+  for (const task of downloadState.tasks) {
+    if (task.status !== 'completed' || task.blobUrl || task.path) continue
+    try {
+      const blob = await idb.get<Blob>('kv', BLOB_KEY_PREFIX + task.id)
+      if (blob) {
+        task.blobUrl = URL.createObjectURL(blob)
+        continue
+      }
+    } catch {}
+    task.status = 'failed'
+    task.error = '下载文件已失效，请重新下载'
+    task.progress = 0
+  }
 }
 
 async function verifyFiles(): Promise<void> {
@@ -224,18 +250,36 @@ function pump(): void {
 }
 
 async function runTask(task: DownloadTask): Promise<void> {
+  const controller = new AbortController()
+  controllers.set(task.id, controller)
+  const cancelled = () => controller.signal.aborted || task.status === 'cancelled'
+  const dropWebBlob = () => {
+    if (Capacitor.isNativePlatform()) return
+    void idb.del('kv', BLOB_KEY_PREFIX + task.id).catch(() => undefined)
+  }
   task.status = 'downloading'
   task.error = ''
   task.progress = 0
   task.received = 0
   task.total = 0
+  if (task.blobUrl) {
+    URL.revokeObjectURL(task.blobUrl)
+    task.blobUrl = undefined
+  }
+  dropWebBlob()
   persist()
   try {
-    const source = await resolveTrackSource(task.track, task.quality)
+    const source = await resolveTrackSource(task.track, task.quality, controller.signal)
+    if (cancelled()) return
     if (!Capacitor.isNativePlatform()) {
-      const response = await fetch(source.url, { headers: source.headers })
+      const response = await fetch(source.url, { headers: source.headers, signal: controller.signal })
       if (!response.ok) throw new Error(`下载失败: HTTP ${response.status}`)
       const blob = await response.blob()
+      if (cancelled()) return
+      try {
+        await idb.set('kv', BLOB_KEY_PREFIX + task.id, blob)
+      } catch {}
+      if (cancelled()) return
       task.blobUrl = URL.createObjectURL(blob)
       task.status = 'completed'
       task.progress = 1
@@ -252,6 +296,7 @@ async function runTask(task: DownloadTask): Promise<void> {
       fileName,
       headers: source.headers
     })
+    if (cancelled()) return
     task.fileName = result.fileName
     task.path = result.path
     task.location = result.location
@@ -260,11 +305,15 @@ async function runTask(task: DownloadTask): Promise<void> {
     task.total = result.size
     task.progress = 1
     task.status = 'completed'
-  } catch (error: any) {
-    if ((task.status as DownloadStatus) === 'cancelled') return
+  } catch (error: unknown) {
+    if (cancelled() || (error instanceof DOMException && error.name === 'AbortError')) {
+      dropWebBlob()
+      return
+    }
     task.status = 'failed'
-    task.error = error?.message ?? '下载失败'
+    task.error = error instanceof Error ? error.message : '下载失败'
   } finally {
+    controllers.delete(task.id)
     persist()
   }
 }
@@ -329,6 +378,9 @@ export async function cancelTask(id: string): Promise<void> {
   if (task.status === 'completed') return
   task.status = 'cancelled'
   task.error = '已取消'
+  controllers.get(id)?.abort()
+  controllers.delete(id)
+  if (!Capacitor.isNativePlatform()) void idb.del('kv', BLOB_KEY_PREFIX + id).catch(() => undefined)
   const index = pending.indexOf(id)
   if (index >= 0) pending.splice(index, 1)
   if (Capacitor.isNativePlatform()) {
@@ -359,6 +411,7 @@ export async function removeTask(id: string, deleteFile = true): Promise<void> {
   const index = downloadState.tasks.findIndex(item => item.id === id)
   if (index >= 0) downloadState.tasks.splice(index, 1)
   if (task.blobUrl) URL.revokeObjectURL(task.blobUrl)
+  if (!Capacitor.isNativePlatform()) void idb.del('kv', BLOB_KEY_PREFIX + id).catch(() => undefined)
   persist()
 }
 

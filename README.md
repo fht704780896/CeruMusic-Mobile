@@ -4,7 +4,7 @@
 
 - 仓库：https://github.com/baipiao5555/CeruMusic-Mobile
 - 下载：https://github.com/baipiao5555/CeruMusic-Mobile/releases
-- 当前版本：**v2.6.14**
+- 当前版本：**v2.8.7**
 
 澜音本身只提供插件运行框架和播放器，不存储、不提供任何音乐文件。支持自行安装澜音 v2 插件或洛雪 LX 音源；LX 模式由应用查询歌曲目录，播放地址由音源脚本解析。
 
@@ -176,21 +176,28 @@ Android 签名配置在 `android/keystore.properties`（已加入 .gitignore）�
 
 ### 回归检查
 
-启动开发服务后，可在 PowerShell 中运行：
+测试入口会自行启动 Vite 测试服务并在结束时关闭：
 
 ```powershell
-$env:CERU_TEST_URL = 'http://127.0.0.1:5180'
-node scripts/test-ui-races.mjs
-node scripts/test-search-suggestions.mjs
-node scripts/test-search-live.mjs
-node scripts/test-player-artwork.mjs
-node scripts/test-lx-catalog.mjs
-node scripts/test-lx-quality.mjs
-node scripts/test-lx-plugin.mjs
-node scripts/test-network-policy.mjs
+npm test           # 类型检查 + 构建 + smoke 回归
+npm run test:ui    # 播放、歌词、搜索与插件 UI 回归
+npm run test:all   # 全部已注册回归
 ```
 
-浏览器测试使用本机 Chrome，可用 `CHROME_PATH` 指定路径。洛雪回归使用受控测试脚本和拦截的网络响应，不下载或执行第三方音源。
+浏览器测试使用本机 Chrome，可用 `CHROME_PATH` 指定路径。单个脚本仍可直接运行，此时需要自行启动开发服务并设置 `CERU_TEST_URL`（默认 `http://127.0.0.1:5180`）。洛雪回归使用受控测试脚本和拦截的网络响应，不下载或执行第三方音源。CI 使用 `browser-actions/setup-chrome` 提供浏览器。
+
+### GitHub Actions 打包
+
+`.github/workflows/ci.yml` 在 push、Pull Request、手动触发（Actions 页面的 `Run workflow`）和 `v*` tag 时执行：类型检查、构建、smoke 回归、Capacitor 同步，并产出名为 `cerumusic-release-apk` 的 artifact（保留 14 天）。推送 `v*` tag 时，APK 会同时附加到对应的 GitHub Release。
+
+未提供签名密钥时，构建沿用 `android/app/build.gradle` 中的 debug 签名，便于 fork 直接出包。要使用正式发布密钥，需在仓库 Settings → Secrets and variables → Actions 添加：
+
+- `KEYSTORE_BASE64`：`.jks` 文件内容的 base64（Linux 用 `base64 -w0 release.jks`，PowerShell 用 `[Convert]::ToBase64String([IO.File]::ReadAllBytes('release.jks'))`）
+- `KEYSTORE_PASSWORD`：keystore 密码
+- `KEY_ALIAS`：签名别名
+- `KEY_PASSWORD`：该别名的密钥密码
+
+配置后工作流会生成 `android/keystore.properties` 并用发布密钥签名。不要把 keystore 文件或 `keystore.properties` 提交进仓库。
 
 ## 插件安全策略
 

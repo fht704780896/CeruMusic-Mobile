@@ -191,9 +191,22 @@ export function stopBackgroundAudio(): void {
   void BackgroundAudio.stop().catch(() => undefined)
 }
 
-export function onMediaAction(handler: (action: string) => void): void {
-  if (!isNativePlatform) return
+/** Returns a disposer so the app can detach system media keys when it unmounts. */
+export function onMediaAction(handler: (action: string) => void): () => void {
+  if (!isNativePlatform) return () => {}
+  let listener: { remove: () => Promise<void> } | undefined
+  let disposed = false
   void BackgroundAudio.addListener('mediaAction', (data) => {
-    if (data?.action) handler(data.action)
-  }).catch(() => undefined)
+    if (!disposed && data?.action) handler(data.action)
+  })
+    .then((handle) => {
+      if (disposed) void handle.remove().catch(() => undefined)
+      else listener = handle
+    })
+    .catch(() => undefined)
+  return () => {
+    disposed = true
+    if (listener) void listener.remove().catch(() => undefined)
+    listener = undefined
+  }
 }

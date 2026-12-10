@@ -87,14 +87,16 @@ export const pluginState = reactive({
 export const pluginToasts = ref<
   Array<{ id: number; message: string; level: string; actionLabel?: string; actionTo?: string }>
 >([])
-export const permissionRequest = ref<{
+interface PermissionPrompt {
   pluginName: string
   name: string
   reason: string
-} | null>(null)
+}
+export const permissionRequest = ref<PermissionPrompt | null>(null)
 export const navigationRequest = ref<any>(null)
 
-let resolvePermission: ((allowed: boolean) => void) | null = null
+/** Queue plugin permission prompts so concurrent requests never leave a caller pending. */
+const permissionQueue: Array<{ prompt: PermissionPrompt; resolve: (allowed: boolean) => void }> = []
 let toastId = 0
 const hosts = new Map<string, PluginHost>()
 const records = new Map<string, PluginRecord>()
@@ -129,10 +131,9 @@ export function notify(message: string, level = 'info'): void {
 }
 
 export function answerPermission(allowed: boolean): void {
-  const resolver = resolvePermission
-  resolvePermission = null
-  permissionRequest.value = null
-  resolver?.(allowed)
+  const current = permissionQueue.shift()
+  current?.resolve(allowed)
+  permissionRequest.value = permissionQueue[0]?.prompt ?? null
 }
 
 export function registerHostHooks(hooks: Partial<PluginHostHooks>): void {
@@ -144,12 +145,13 @@ function hooksFor(): PluginHostHooks {
     onNotice: (notice: PluginNotice) => showToast(notice.message, notice.level ?? 'info'),
     onPermissionRequest: (request) =>
       new Promise<boolean>((resolve) => {
-        resolvePermission = resolve
-        permissionRequest.value = {
+        const prompt: PermissionPrompt = {
           pluginName: request.pluginName,
           name: request.name,
           reason: request.reason
         }
+        permissionQueue.push({ prompt, resolve })
+        if (permissionQueue.length === 1) permissionRequest.value = prompt
       }),
     onNavigate: (request) => {
       if (request.type === 'state' || request.type === 'close-view') { accountSurfaceEvent(request); return }
@@ -490,14 +492,12 @@ export async function initPlugins(): Promise<void> {
       }
     }
     refresh()
-    for (const record of list) {
-      if (!record.enabled) continue
-      try {
-        await enablePlugin(record.pluginId)
-      } catch (error) {
-        console.warn('恢复插件失败:', error)
-      }
-    }
+    // Sandboxes start independently; serialising them made cold boot scale with plugin count.
+    await Promise.all(
+      list.filter((record) => record.enabled).map((record) =>
+        enablePlugin(record.pluginId).catch((error) => console.warn('恢复插件失败:', error))
+      )
+    )
     if (allProviders().some((provider) => provider.providerId === selectedProvider)) {
       pluginState.selectedProvider = selectedProvider
     }

@@ -2,6 +2,7 @@
 import { computed, onMounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import Icon from '@/components/Icon.vue'
+import SettingToggleRow from '@/components/SettingToggleRow.vue'
 import OptionSheet from '@/components/OptionSheet.vue'
 import { settingsState, updateSettings } from '@/core/settings'
 import {
@@ -18,9 +19,9 @@ import { authState, displayName, login, logout } from '@/core/auth'
 import { downloadSummary, formatDownloadTemplate } from '@/core/downloads'
 import { libraryState } from '@/core/library'
 import { updateState } from '@/core/updater'
-import type { Track } from '@/core/track'
 import type { AccentColor, AppFont } from '@/core/settings'
 import { confirmAction } from '@/core/confirm'
+import { SPEED_OPTIONS, LYRIC_SCALES } from '@/core/constants'
 import { audioCacheSize, clearAudioCache } from '@/core/cache/audioCache'
 
 const router = useRouter()
@@ -123,6 +124,7 @@ const ROW_TERMS: Record<string, string> = {
   'playback:headset': '耳机拔出时暂停 耳机 暂停',
   'playback:mix': '与其他应用同时播放 同时播放 混音 音频焦点 其他应用',
   'playback:fallback': '播放失败自动切换音源 音源 失败 切换',
+  'playback:autoNext': '播放失败自动下一首 无可切换音源 失败 切歌 跳过 下一首',
   'playback:swipePlayer': '播放页左右滑动切歌 手势 滑动 切歌',
   'playback:swipeTabs': '主页面左右滑动切换 手势 滑动 页面',
   'download:quality': '下载音质 音质 下载',
@@ -183,13 +185,8 @@ const accents: Array<{ value: AccentColor; label: string }> = [
   { value: 'orange', label: '橙色' }
 ]
 
-const speedOptions = [0.75, 1, 1.25, 1.5, 2]
-const lyricScales = [
-  { value: 0.9, label: '小' },
-  { value: 1, label: '标准' },
-  { value: 1.12, label: '大' },
-  { value: 1.25, label: '特大' }
-]
+const speedOptions = SPEED_OPTIONS
+const lyricScales = LYRIC_SCALES
 const offsetOptions = Array.from({ length: 21 }, (_, index) => (index - 10) / 10)
 const appFonts: Array<{ value: AppFont; label: string; hint: string }> = [
   { value: 'system', label: '系统默认', hint: '跟随手机 UI 字体，最稳妥' },
@@ -229,18 +226,12 @@ onMounted(() => {
 })
 
 const previewTrack = {
-  id: 'preview',
   providerId: 'demo',
   providerName: '示例音源',
-  pluginId: '',
-  ref: { providerId: 'demo', kind: 'track', id: 'preview' },
   title: '夜曲',
   artist: '周杰伦',
-  album: '十一月的萧邦',
-  durationMs: 0,
-  artwork: '',
-  qualities: []
-} as unknown as Track
+  album: '十一月的萧邦'
+}
 
 const templatePreview = computed(
   () =>
@@ -529,7 +520,8 @@ async function resetSettings(): Promise<void> {
     keepScreenOn: true,
     playOnHeadset: true,
     allowAudioMix: true,
-    autoSourceFallback: true
+    autoSourceFallback: true,
+    autoNextOnFailure: true
   })
 }
 </script>
@@ -735,37 +727,23 @@ async function resetSettings(): Promise<void> {
             <Icon name="chevron-down" :size="13" />
           </div>
 
-          <div v-if="show('playback:keepScreenOn')" class="settingrow">
-            <span class="ico"><Icon name="smartphone" :size="15" /></span>
-            <div class="body">
-              <div class="lab">播放时保持亮屏</div>
-              <div class="sub">歌词页不自动息屏</div>
-            </div>
-            <button
-              class="switch"
-              :class="{ on: settingsState.keepScreenOn }"
-              role="switch"
-              :aria-checked="settingsState.keepScreenOn"
-              aria-label="播放时保持亮屏"
-              @click="updateSettings({ keepScreenOn: !settingsState.keepScreenOn })"
-            />
-          </div>
+          <SettingToggleRow
+            v-if="show('playback:keepScreenOn')"
+            icon="smartphone"
+            label="播放时保持亮屏"
+            description="歌词页不自动息屏"
+            :checked="settingsState.keepScreenOn"
+            @toggle="updateSettings({ keepScreenOn: !settingsState.keepScreenOn })"
+          />
 
-          <div v-if="show('playback:cache')" class="settingrow">
-            <span class="ico"><Icon name="cloud" :size="15" /></span>
-            <div class="body">
-              <div class="lab">播放缓存</div>
-              <div class="sub">听过的歌留在手机上，重听不再走流量</div>
-            </div>
-            <button
-              class="switch"
-              :class="{ on: settingsState.playbackCache }"
-              role="switch"
-              :aria-checked="settingsState.playbackCache"
-              aria-label="播放缓存"
-              @click="updateSettings({ playbackCache: !settingsState.playbackCache })"
-            />
-          </div>
+          <SettingToggleRow
+            v-if="show('playback:cache')"
+            icon="cloud"
+            label="播放缓存"
+            description="听过的歌留在手机上，重听不再走流量"
+            :checked="settingsState.playbackCache"
+            @toggle="updateSettings({ playbackCache: !settingsState.playbackCache })"
+          />
 
           <div v-if="show('playback:cacheClear')" class="settingrow">
             <span class="ico"><Icon name="trash" :size="15" /></span>
@@ -792,85 +770,59 @@ async function resetSettings(): Promise<void> {
             />
           </div>
 
-          <div v-if="show('playback:headset')" class="settingrow">
-            <span class="ico"><Icon name="volume" :size="15" /></span>
-            <div class="body">
-              <div class="lab">耳机拔出时暂停</div>
-              <div class="sub">避免外放打扰</div>
-            </div>
-            <button
-              class="switch"
-              :class="{ on: settingsState.playOnHeadset }"
-              role="switch"
-              :aria-checked="settingsState.playOnHeadset"
-              aria-label="耳机拔出时暂停"
-              @click="updateSettings({ playOnHeadset: !settingsState.playOnHeadset })"
-            />
-          </div>
+          <SettingToggleRow
+            v-if="show('playback:headset')"
+            icon="volume"
+            label="耳机拔出时暂停"
+            description="避免外放打扰"
+            :checked="settingsState.playOnHeadset"
+            @toggle="updateSettings({ playOnHeadset: !settingsState.playOnHeadset })"
+          />
 
-          <div v-if="show('playback:mix')" class="settingrow">
-            <span class="ico"><Icon name="volume" :size="15" /></span>
-            <div class="body">
-              <div class="lab">与其他应用同时播放</div>
-              <div class="sub">开启后，其他应用播放音乐或视频时，澜音不会被暂停</div>
-            </div>
-            <button
-              class="switch"
-              :class="{ on: settingsState.allowAudioMix }"
-              role="switch"
-              :aria-checked="settingsState.allowAudioMix"
-              aria-label="与其他应用同时播放"
-              @click="updateSettings({ allowAudioMix: !settingsState.allowAudioMix })"
-            />
-          </div>
+          <SettingToggleRow
+            v-if="show('playback:mix')"
+            icon="volume"
+            label="与其他应用同时播放"
+            description="开启后，其他应用播放音乐或视频时，澜音不会被暂停"
+            :checked="settingsState.allowAudioMix"
+            @toggle="updateSettings({ allowAudioMix: !settingsState.allowAudioMix })"
+          />
 
-          <div v-if="show('playback:fallback')" class="settingrow">
-            <span class="ico"><Icon name="refresh" :size="15" /></span>
-            <div class="body">
-              <div class="lab">播放失败自动切换音源</div>
-              <div class="sub">当前插件拿不到地址时换一个音源重试</div>
-            </div>
-            <button
-              class="switch"
-              :class="{ on: settingsState.autoSourceFallback }"
-              role="switch"
-              :aria-checked="settingsState.autoSourceFallback"
-              aria-label="播放失败自动切换音源"
-              @click="updateSettings({ autoSourceFallback: !settingsState.autoSourceFallback })"
-            />
-          </div>
+          <SettingToggleRow
+            v-if="show('playback:fallback')"
+            icon="refresh"
+            label="播放失败自动切换音源"
+            description="当前插件拿不到地址时换一个音源重试"
+            :checked="settingsState.autoSourceFallback"
+            @toggle="updateSettings({ autoSourceFallback: !settingsState.autoSourceFallback })"
+          />
 
-          <div v-if="show('playback:swipePlayer')" class="settingrow">
-            <span class="ico"><Icon name="sort" :size="15" /></span>
-            <div class="body">
-              <div class="lab">播放页左右滑动切歌</div>
-              <div class="sub">在封面区域滑动切换上一首 / 下一首</div>
-            </div>
-            <button
-              class="switch"
-              :class="{ on: settingsState.swipePlayer }"
-              role="switch"
-              :aria-checked="settingsState.swipePlayer"
-              aria-label="播放页左右滑动切歌"
-              @click="updateSettings({ swipePlayer: !settingsState.swipePlayer })"
-            />
-          </div>
+          <SettingToggleRow
+            v-if="show('playback:autoNext')"
+            icon="next"
+            label="无可切换音源时自动下一首"
+            description="播放失败且其他音源也播不了时，接着播放下一首"
+            :checked="settingsState.autoNextOnFailure"
+            @toggle="updateSettings({ autoNextOnFailure: !settingsState.autoNextOnFailure })"
+          />
 
-          <div v-if="show('playback:swipeTabs')" class="settingrow">
-            <span class="ico"><Icon name="sort" :size="15" /></span>
-            <div class="body">
-              <div class="lab">主页面左右滑动切换</div>
-              <div class="sub">在发现 / 搜索 / 歌单 / 音乐库之间滑动</div>
-            </div>
-            <button
-              class="switch"
-              :class="{ on: settingsState.swipeTabs }"
-              role="switch"
-              :aria-checked="settingsState.swipeTabs"
-              aria-label="主页面左右滑动切换"
-              @click="updateSettings({ swipeTabs: !settingsState.swipeTabs })"
-            />
-          </div>
+          <SettingToggleRow
+            v-if="show('playback:swipePlayer')"
+            icon="sort"
+            label="播放页左右滑动切歌"
+            description="在封面区域滑动切换上一首 / 下一首"
+            :checked="settingsState.swipePlayer"
+            @toggle="updateSettings({ swipePlayer: !settingsState.swipePlayer })"
+          />
+
+          <SettingToggleRow
+            v-if="show('playback:swipeTabs')"
+            icon="sort"
+            label="主页面左右滑动切换"
+            description="在发现 / 搜索 / 歌单 / 音乐库之间滑动"
+            :checked="settingsState.swipeTabs"
+            @toggle="updateSettings({ swipeTabs: !settingsState.swipeTabs })"
+          />
         </div>
       </section>
 
@@ -916,53 +868,32 @@ async function resetSettings(): Promise<void> {
             <Icon name="chevron-down" :size="13" />
           </div>
 
-          <div v-if="show('lyrics:show')" class="settingrow">
-            <span class="ico"><Icon name="scroll-text" :size="15" /></span>
-            <div class="body">
-              <div class="lab">显示歌词</div>
-              <div class="sub">播放页展示滚动歌词</div>
-            </div>
-            <button
-              class="switch"
-              :class="{ on: settingsState.showLyrics }"
-              role="switch"
-              :aria-checked="settingsState.showLyrics"
-              aria-label="显示歌词"
-              @click="updateSettings({ showLyrics: !settingsState.showLyrics })"
-            />
-          </div>
+          <SettingToggleRow
+            v-if="show('lyrics:show')"
+            icon="scroll-text"
+            label="显示歌词"
+            description="播放页展示滚动歌词"
+            :checked="settingsState.showLyrics"
+            @toggle="updateSettings({ showLyrics: !settingsState.showLyrics })"
+          />
 
-          <div v-if="show('lyrics:cloud')" class="settingrow">
-            <span class="ico"><Icon name="cloud" :size="15" /></span>
-            <div class="body">
-              <div class="lab">自动匹配云歌词</div>
-              <div class="sub">插件不提供歌词时尝试云端匹配</div>
-            </div>
-            <button
-              class="switch"
-              :class="{ on: settingsState.cloudLyrics }"
-              role="switch"
-              :aria-checked="settingsState.cloudLyrics"
-              aria-label="自动匹配云歌词"
-              @click="updateSettings({ cloudLyrics: !settingsState.cloudLyrics })"
-            />
-          </div>
+          <SettingToggleRow
+            v-if="show('lyrics:cloud')"
+            icon="cloud"
+            label="自动匹配云歌词"
+            description="插件不提供歌词时尝试云端匹配"
+            :checked="settingsState.cloudLyrics"
+            @toggle="updateSettings({ cloudLyrics: !settingsState.cloudLyrics })"
+          />
 
-          <div v-if="show('lyrics:shared')" class="settingrow">
-            <span class="ico"><Icon name="share" :size="15" /></span>
-            <div class="body">
-              <div class="lab">启用歌词共享</div>
-              <div class="sub">把本机歌词同步到系统与桌面端</div>
-            </div>
-            <button
-              class="switch"
-              :class="{ on: settingsState.systemLyrics }"
-              role="switch"
-              :aria-checked="settingsState.systemLyrics"
-              aria-label="启用歌词共享"
-              @click="updateSettings({ systemLyrics: !settingsState.systemLyrics })"
-            />
-          </div>
+          <SettingToggleRow
+            v-if="show('lyrics:shared')"
+            icon="share"
+            label="启用歌词共享"
+            description="把本机歌词同步到系统与桌面端"
+            :checked="settingsState.systemLyrics"
+            @toggle="updateSettings({ systemLyrics: !settingsState.systemLyrics })"
+          />
 
           <div
             v-if="show('lyrics:sharedTranslation')"
@@ -1096,21 +1027,14 @@ async function resetSettings(): Promise<void> {
             <Icon name="chevron" :size="14" />
           </button>
 
-          <div v-if="show('data:logs')" class="settingrow">
-            <span class="ico"><Icon name="history" :size="15" /></span>
-            <div class="body">
-              <div class="lab">运行日志</div>
-              <div class="sub">记录播放、插件与网络事件，便于排查</div>
-            </div>
-            <button
-              class="switch"
-              :class="{ on: settingsState.logsEnabled }"
-              role="switch"
-              :aria-checked="settingsState.logsEnabled"
-              aria-label="运行日志"
-              @click="updateSettings({ logsEnabled: !settingsState.logsEnabled })"
-            />
-          </div>
+          <SettingToggleRow
+            v-if="show('data:logs')"
+            icon="history"
+            label="运行日志"
+            description="记录播放、插件与网络事件，便于排查"
+            :checked="settingsState.logsEnabled"
+            @toggle="updateSettings({ logsEnabled: !settingsState.logsEnabled })"
+          />
 
           <div
             v-if="show('data:verbose')"
@@ -1168,21 +1092,14 @@ async function resetSettings(): Promise<void> {
             <span class="val">{{ appVersion }}</span>
           </div>
 
-          <div v-if="show('about:autoUpdate')" class="settingrow">
-            <span class="ico"><Icon name="plugin" :size="15" /></span>
-            <div class="body">
-              <div class="lab">自动更新音源</div>
-              <div class="sub">启动时自动更新有更新地址的已安装插件</div>
-            </div>
-            <button
-              class="switch"
-              :class="{ on: settingsState.pluginAutoUpdate }"
-              role="switch"
-              :aria-checked="settingsState.pluginAutoUpdate"
-              aria-label="自动更新音源"
-              @click="updateSettings({ pluginAutoUpdate: !settingsState.pluginAutoUpdate })"
-            />
-          </div>
+          <SettingToggleRow
+            v-if="show('about:autoUpdate')"
+            icon="plugin"
+            label="自动更新音源"
+            description="启动时自动更新有更新地址的已安装插件"
+            :checked="settingsState.pluginAutoUpdate"
+            @toggle="updateSettings({ pluginAutoUpdate: !settingsState.pluginAutoUpdate })"
+          />
 
           <button v-if="show('about:update')" class="settingrow tap" @click="router.push('/update')">
             <span class="ico"><Icon name="refresh" :size="15" /></span>

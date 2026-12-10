@@ -5,7 +5,6 @@ import { Capacitor } from '@capacitor/core'
 import { App as NativeApp } from '@capacitor/app'
 import { SplashScreen } from '@capacitor/splash-screen'
 import { StatusBar, Style } from '@capacitor/status-bar'
-import { IonApp } from '@ionic/vue'
 import BottomNav from '@/components/BottomNav.vue'
 import ConfirmSheet from '@/components/ConfirmSheet.vue'
 import MiniPlayer from '@/components/MiniPlayer.vue'
@@ -39,7 +38,6 @@ import { registerLibraryHostHooks, restoreLibrary } from '@/core/library'
 import {
   applyTheme,
   registerSettingsHostHooks,
-  restoreSettings,
   setNativeDarkOverride,
   settingsState
 } from '@/core/settings'
@@ -118,6 +116,7 @@ let appDisposed = false
 let autoUpdateRunning = false
 let autoUpdateAwaitingDisplay = false
 let disposeSheetFocus: (() => void) | undefined
+let disposeMediaActions: (() => void) | undefined
 
 function isAppForeground(): boolean {
   return !appDisposed && appActive && document.visibilityState !== 'hidden'
@@ -176,7 +175,7 @@ async function syncStatusBar(): Promise<void> {
 // Android 上闪屏还没隐藏时调用 setStyle 会被系统丢弃，需要在隐藏后重试。
 function scheduleStatusBarSync(): void {
   if (!nativePlatform) return
-  for (const delay of [0, 350, 900, 1800, 3000]) {
+  for (const delay of [0, 600, 1800]) {
     window.setTimeout(() => void syncStatusBar(), delay)
   }
   void SplashScreen.hide()
@@ -355,7 +354,6 @@ async function handleDeepLink(url: string): Promise<void> {
 onMounted(async () => {
   logEvent('info', 'APP', '应用启动', `${__APP_VERSION__} · ${Capacitor.getPlatform()}`)
   disposeSheetFocus = installSheetFocusRestore()
-  restoreSettings()
   initSystemInsets()
   initNativeTheme()
   window.addEventListener('touchstart', onTouchClickStart, { passive: true, capture: true })
@@ -381,7 +379,7 @@ onMounted(async () => {
   registerSettingsHostHooks()
   registerDownloadHostHooks()
   restorePlayer()
-  onMediaAction((action) => {
+  disposeMediaActions = onMediaAction((action) => {
     if (action === 'play') void resume()
     else if (action === 'pause') pause()
     else if (action === 'next') void next()
@@ -392,23 +390,25 @@ onMounted(async () => {
       stopBackgroundAudio()
     }
   })
-  // 不等音源插件加载，启动更新与播放器/插件初始化互不阻塞。
+  // 音源插件恢复完全在后台进行；界面先用缓存描述符渲染，不阻塞挂载。
   void promptAvailableUpdate()
-  await initPlugins()
-  if (!pluginState.plugins.length) {
-    try {
-      await installDemoPlugin()
-    } catch (error) {
-      console.warn('安装内置示例插件失败:', error)
-    } finally {
+  void (async () => {
+    await initPlugins()
+    if (!pluginState.plugins.length) {
+      try {
+        await installDemoPlugin()
+      } catch (error) {
+        console.warn('安装内置示例插件失败:', error)
+      } finally {
+        pluginState.loading = false
+      }
+    } else {
       pluginState.loading = false
     }
-  } else {
-    pluginState.loading = false
-  }
-  if (pluginState.selectedProvider) selectProvider(pluginState.selectedProvider)
-  // 带更新地址的音源插件：启动后静默安装安全更新（6 小时内不重复）。
-  if (settingsState.pluginAutoUpdate) void checkAllPluginUpdates()
+    if (pluginState.selectedProvider) selectProvider(pluginState.selectedProvider)
+    // 带更新地址的音源插件：启动后静默安装安全更新（6 小时内不重复）。
+    if (settingsState.pluginAutoUpdate) void checkAllPluginUpdates()
+  })()
   window.matchMedia?.('(prefers-color-scheme: dark)').addEventListener?.('change', () => {
     if (settingsState.theme === 'system') {
       applyTheme()
@@ -487,6 +487,8 @@ onUnmounted(() => {
   pageMotionTimer = undefined
   disposeSheetFocus?.()
   disposeSheetFocus = undefined
+  disposeMediaActions?.()
+  disposeMediaActions = undefined
   document.removeEventListener('visibilitychange', onAppVisibilityChange)
   window.removeEventListener('touchstart', onTouchClickStart, true)
   document.removeEventListener('click', onDuplicateTouchClick, true)

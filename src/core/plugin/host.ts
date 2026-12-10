@@ -10,7 +10,6 @@ import { selectPlaybackQuality } from '../quality'
 import { secureStore } from '../native/secureStore'
 import { sha256Hex } from '../storage/idb'
 import { authState } from '../auth'
-import { refreshMusicFreeAdapter } from './musicfree'
 
 const LX_RPC_METHODS = new Set([
   'http.request', 'operations.cancel', 'ui.toast',
@@ -171,6 +170,7 @@ export class PluginHost {
       this.lxReady = true
       return
     }
+    const { refreshMusicFreeAdapter } = await import('./musicfree')
     const executionCode = await refreshMusicFreeAdapter(this.code, this.manifest)
     const parsed = readPluginArtifact(executionCode)
     if (parsed.header.manifest.manifestVersion !== 2) throw new Error('只支持澜音 v2 插件')

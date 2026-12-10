@@ -33,6 +33,8 @@ export interface AppSettings {
   allowAudioMix: boolean
   /** Try another enabled provider when the current one cannot play a track. */
   autoSourceFallback: boolean
+  /** Skip to the next track when playback fails and no other source can play it. */
+  autoNextOnFailure: boolean
   /** Swipe left/right on the player page to change tracks. */
   swipePlayer: boolean
   /** Swipe left/right between the three main tabs. */
@@ -77,6 +79,7 @@ export const settingsState = reactive<AppSettings>({
   playOnHeadset: true,
   allowAudioMix: true,
   autoSourceFallback: true,
+  autoNextOnFailure: true,
   swipePlayer: true,
   swipeTabs: true,
   systemLyrics: true,
@@ -91,33 +94,59 @@ export const settingsState = reactive<AppSettings>({
   version: 3
 })
 
+/** Only copy known keys with the same primitive type as their defaults. */
+function sanitizeSaved(raw: Record<string, unknown>): Partial<AppSettings> {
+  const clean: Record<string, unknown> = {}
+  for (const [key, fallback] of Object.entries(settingsState)) {
+    const value = raw[key]
+    if (value === undefined) continue
+    if (typeof fallback === 'boolean' && typeof value === 'boolean') clean[key] = value
+    else if (typeof fallback === 'number' && typeof value === 'number' && Number.isFinite(value)) clean[key] = value
+    else if (typeof fallback === 'string' && typeof value === 'string') clean[key] = value
+  }
+  return clean as Partial<AppSettings>
+}
+
 export function restoreSettings(): void {
   try {
     const raw = localStorage.getItem(KEY)
     if (raw) {
-      const saved = JSON.parse(raw)
-      if (saved && saved.version !== 2 && saved.version !== 3) {
-        // v1 defaulted to 128k, which made plugins with higher tiers feel low.
-        if (saved.quality === '128k') saved.quality = ''
-        saved.version = 2
+      const parsed: unknown = JSON.parse(raw)
+      const saved =
+        parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+          ? { ...(parsed as Record<string, unknown>) }
+          : null
+      if (saved) {
+        if (saved.version !== 2 && saved.version !== 3) {
+          // v1 defaulted to 128k, which made plugins with higher tiers feel low.
+          if (saved.quality === '128k') saved.quality = ''
+          saved.version = 2
+        }
+        if (typeof saved.version !== 'number' || saved.version < 3) {
+          // v3 makes "play alongside other apps" the safe default. Older builds
+          // requested exclusive focus and could pause immediately when it was denied.
+          saved.allowAudioMix = true
+          saved.version = 3
+        }
+        // 旧版本只有歌词字体；升级后沿用为全局字体
+        if (!saved.fontFamily && typeof saved.lyricFont === 'string') {
+          saved.fontFamily = saved.lyricFont
+          delete saved.lyricFont
+        }
+        if (saved.fontFamily === 'kai' || saved.fontFamily === 'round') saved.fontFamily = 'wenkai'
+        Object.assign(settingsState, sanitizeSaved(saved))
+        delete (settingsState as unknown as Record<string, unknown>).lyricFont
+        if (!FONT_STACKS[settingsState.fontFamily]) settingsState.fontFamily = 'system'
       }
-      if (!saved || Number(saved.version) < 3) {
-        // v3 makes "play alongside other apps" the safe default. Older builds
-        // requested exclusive focus and could pause immediately when it was denied.
-        saved.allowAudioMix = true
-        saved.version = 3
-      }
-      // 旧版本只有歌词字体；升级后沿用为全局字体
-      if (!saved.fontFamily && saved.lyricFont) {
-        saved.fontFamily = saved.lyricFont
-        delete saved.lyricFont
-      }
-      if (saved.fontFamily === 'kai' || saved.fontFamily === 'round') saved.fontFamily = 'wenkai'
-      Object.assign(settingsState, saved)
-      delete (settingsState as unknown as Record<string, unknown>).lyricFont
-      if (!FONT_STACKS[settingsState.fontFamily]) settingsState.fontFamily = 'system'
     }
-  } catch {}
+  } catch (error) {
+    logEvent(
+      'warn',
+      'SETTINGS',
+      '设置读取失败，已使用默认值',
+      error instanceof Error ? error.message : String(error)
+    )
+  }
   applyTheme()
   applyLoggingEnabled()
   applyVerboseLogs()
@@ -127,7 +156,14 @@ export function restoreSettings(): void {
 function persist(): void {
   try {
     localStorage.setItem(KEY, JSON.stringify(settingsState))
-  } catch {}
+  } catch (error) {
+    logEvent(
+      'warn',
+      'SETTINGS',
+      '设置写入失败，本次修改仅保存在内存',
+      error instanceof Error ? error.message : String(error)
+    )
+  }
 }
 
 export function updateSettings(patch: Partial<AppSettings>): void {
@@ -277,26 +313,35 @@ export function applyTheme(): void {
   applyFontFamily()
 }
 
+/** Plugins may only flip these booleans; new entries need one line, not two. */
+const HOST_BOOLEAN_SETTINGS = [
+  'showLyrics',
+  'cloudLyrics',
+  'keepScreenOn',
+  'playOnHeadset',
+  'allowAudioMix',
+  'autoSourceFallback',
+  'autoNextOnFailure',
+  'systemLyrics',
+  'systemLyricsTranslation'
+] as const satisfies readonly (keyof AppSettings)[]
+
+function pickHostBooleans(patch: Record<string, unknown>): Partial<AppSettings> {
+  const allowed: Record<string, boolean> = {}
+  for (const key of HOST_BOOLEAN_SETTINGS) {
+    if (typeof patch[key] === 'boolean') allowed[key] = patch[key] as boolean
+  }
+  return allowed as Partial<AppSettings>
+}
+
 export function registerSettingsHostHooks(): void {
   registerHostHooks({
     settings: {
       get: () => ({ ...settingsState }),
-      update: (patch: Record<string, any>) => {
-        const allowed: Partial<AppSettings> = {}
+      update: (patch: Record<string, unknown>) => {
+        const allowed: Partial<AppSettings> = pickHostBooleans(patch)
         if (patch.theme === 'light' || patch.theme === 'dark' || patch.theme === 'system')
           allowed.theme = patch.theme
-        if (typeof patch.showLyrics === 'boolean') allowed.showLyrics = patch.showLyrics
-        if (typeof patch.cloudLyrics === 'boolean') allowed.cloudLyrics = patch.cloudLyrics
-        if (typeof patch.keepScreenOn === 'boolean') allowed.keepScreenOn = patch.keepScreenOn
-        if (typeof patch.playOnHeadset === 'boolean') allowed.playOnHeadset = patch.playOnHeadset
-        if (typeof patch.allowAudioMix === 'boolean') allowed.allowAudioMix = patch.allowAudioMix
-        if (typeof patch.autoSourceFallback === 'boolean') {
-          allowed.autoSourceFallback = patch.autoSourceFallback
-        }
-        if (typeof patch.systemLyrics === 'boolean') allowed.systemLyrics = patch.systemLyrics
-        if (typeof patch.systemLyricsTranslation === 'boolean') {
-          allowed.systemLyricsTranslation = patch.systemLyricsTranslation
-        }
         updateSettings(allowed)
         return { ...settingsState }
       }

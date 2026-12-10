@@ -33,6 +33,7 @@ import { settingsState, updateSettings } from '@/core/settings'
 import { qualityLabel } from '@/core/quality'
 import { downloadTrack, isDownloaded } from '@/core/downloads'
 import { notify } from '@/core/plugin/manager'
+import { SPEED_OPTIONS, LYRIC_SCALES } from '@/core/constants'
 import { setBackGuard } from '@/core/native/backGuard'
 import {
   cancelPlayerMorph,
@@ -82,13 +83,8 @@ const sleepMinutes = ref(0)
 let sleepPoll: ReturnType<typeof setInterval> | null = null
 let swipeStart: { x: number; y: number; time: number } | null = null
 
-const speedOptions = [0.75, 1, 1.25, 1.5, 2]
-const lyricScales = [
-  { value: 0.9, label: '小' },
-  { value: 1, label: '标准' },
-  { value: 1.12, label: '大' },
-  { value: 1.25, label: '特大' }
-]
+const speedOptions = SPEED_OPTIONS
+const lyricScales = LYRIC_SCALES
 // 正负两秒可选：音源歌词和音频版本不一致时经常差到一两秒，±500ms 不够用。
 const offsets = [-2000, -1000, -500, 0, 500, 1000, 2000]
 

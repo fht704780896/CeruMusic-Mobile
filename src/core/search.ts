@@ -223,12 +223,15 @@ export async function searchLyricCatalog(snippet: string, limit = 10): Promise<L
   const word = snippet.trim()
   if (!word) return []
   const url = `${LYRIC_SEARCH_URL}?format=json&t=7&n=${limit}&p=1&w=${encodeURIComponent(word)}`
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), 9000)
   try {
-    const response = await Promise.race([
-      httpRequest({ url, headers: { Referer: 'https://y.qq.com/' } }),
-      new Promise<null>((resolve) => setTimeout(() => resolve(null), 9000))
-    ])
-    if (!response || response.status !== 200) return []
+    const response = await httpRequest({
+      url,
+      headers: { Referer: 'https://y.qq.com/' },
+      signal: controller.signal
+    })
+    if (response.status !== 200) return []
     const list = response.data?.data?.lyric?.list
     if (!Array.isArray(list)) return []
     const out: LyricCandidate[] = []
@@ -248,5 +251,7 @@ export async function searchLyricCatalog(snippet: string, limit = 10): Promise<L
     return out
   } catch {
     return []
+  } finally {
+    clearTimeout(timer)
   }
 }
