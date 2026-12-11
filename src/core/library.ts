@@ -79,8 +79,12 @@ export function restoreLibrary(): void {
   } catch {}
 }
 
+function trackIdentity(track: Track): string {
+  return `${track.providerId}\u0000${track.id}`
+}
+
 function sameTrack(a: Track, b: Track): boolean {
-  return a.id === b.id && a.providerId === b.providerId
+  return trackIdentity(a) === trackIdentity(b)
 }
 
 export function isFavorite(track: Track): boolean {
@@ -199,6 +203,27 @@ export function addTrackToPlaylist(id: string, track: Track): boolean {
   playlist.tracks.push(track)
   persist()
   return true
+}
+
+/** 批量追加并在歌单内去重；重复曲目只计一次，避免队列里的同一首被加多遍。 */
+export function addTracksToPlaylist(id: string, tracks: Track[]): { added: number; skipped: number } {
+  const playlist = libraryState.playlists.find((item) => item.id === id)
+  if (!playlist || !tracks.length) return { added: 0, skipped: 0 }
+  const seen = new Set(playlist.tracks.map(trackIdentity))
+  let added = 0
+  let skipped = 0
+  for (const track of tracks) {
+    const key = trackIdentity(track)
+    if (seen.has(key)) {
+      skipped += 1
+      continue
+    }
+    seen.add(key)
+    playlist.tracks.push(track)
+    added += 1
+  }
+  if (added) persist()
+  return { added, skipped }
 }
 
 export function removeTrackFromPlaylist(id: string, track: Track): void {

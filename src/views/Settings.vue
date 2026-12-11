@@ -107,7 +107,7 @@ const ROW_TERMS: Record<string, string> = {
   'appearance:theme': '外观 主题 跟随系统 浅色 深色 夜间',
   'appearance:background': '背景 自定义 图片 视频 壁纸 遮罩 模糊',
   'appearance:accent': '主题色 强调色 青绿 蓝色 紫色 橙色 配色',
-  'playback:quality': '播放 默认音质 音质 自动 最高 无损',
+  'playback:quality': '播放 默认音质 音质 自动 最低 最高 无损',
   'playback:mode': '播放模式 顺序播放 列表循环 单曲循环 随机播放',
   'playback:speed': '播放速度 倍速 0.75 1.5 2',
   'lyrics:scale': '歌词字号 字号 大小 特大',
@@ -119,6 +119,7 @@ const ROW_TERMS: Record<string, string> = {
   'lyrics:sharedTranslation': '共享翻译 翻译 歌词',
   'playback:keepScreenOn': '播放时保持亮屏 亮屏 屏幕',
   'playback:cache': '播放缓存 缓存 流量 离线 重听',
+  'playback:dataSaver': '省流模式 省流量 移动数据 Wi-Fi 低音质',
   'playback:cacheClear': '清理播放缓存 缓存 清理 删除 占用',
   'playback:island': '岛歌词 歌词 岛 灵动 锁屏 车载 媒体标题 兼容',
   'playback:headset': '耳机拔出时暂停 耳机 暂停',
@@ -250,10 +251,10 @@ function onTemplateInput(event: Event): void {
 
 const qualities = computed(() => availableQualities())
 const qualityHint = computed(() =>
-  settingsState.quality ? qualityDescription(settingsState.quality) : '自动取当前歌曲的最高档'
+  settingsState.quality ? qualityDescription(settingsState.quality) : '自动从最低可用档开始'
 )
 const currentQualityLabel = computed(() =>
-  settingsState.quality ? qualityLabel(settingsState.quality) : '自动（最高）'
+  settingsState.quality ? qualityLabel(settingsState.quality) : '自动（低→高）'
 )
 const downloadQualityLabel = computed(() =>
   settingsState.downloadQuality ? qualityLabel(settingsState.downloadQuality) : '跟随播放音质'
@@ -307,7 +308,7 @@ type PickerKey =
 const picker = ref<PickerKey | null>(null)
 
 const qualityPickerOptions = computed<PickOption[]>(() => [
-  { value: '', label: '自动（最高）', desc: '每次播放都取当前歌曲可用的最高档' },
+  { value: '', label: '自动（低→高）', desc: '从最低可用音质开始，失败后逐步尝试更高档' },
   ...qualities.value.map((quality) => ({
     value: quality,
     label: qualityLabel(quality),
@@ -525,6 +526,7 @@ async function resetSettings(): Promise<void> {
     autoSourceFallback: true,
     autoNextOnFailure: true,
     preloadNextTrack: true,
+    dataSaver: false,
     useNativePlayer: false
   })
 }
@@ -589,7 +591,7 @@ async function resetSettings(): Promise<void> {
         </div>
         <div class="acc">
           <div class="av">
-            <img v-if="authState.user?.picture" :src="authState.user.picture" alt="" />
+            <img v-if="authState.user?.picture" :src="authState.user.picture" alt="" decoding="async" referrerpolicy="no-referrer" />
             <template v-else>澜</template>
           </div>
           <div class="accbody">
@@ -749,6 +751,15 @@ async function resetSettings(): Promise<void> {
             @toggle="updateSettings({ playbackCache: !settingsState.playbackCache })"
           />
 
+          <SettingToggleRow
+            v-if="show('playback:dataSaver')"
+            icon="wifi-off"
+            label="省流模式"
+            description="关闭预加载与云歌词、优先低音质，下载和自动同步仅在 Wi-Fi 下进行"
+            :checked="settingsState.dataSaver"
+            @toggle="updateSettings({ dataSaver: !settingsState.dataSaver })"
+          />
+
           <div v-if="show('playback:cacheClear')" class="settingrow">
             <span class="ico"><Icon name="trash" :size="15" /></span>
             <div class="body">
@@ -814,7 +825,7 @@ async function resetSettings(): Promise<void> {
             v-if="show('playback:preloadNext')"
             icon="refresh"
             label="预加载下一首"
-            description="播放时提前解析下一首地址，切歌等待更短"
+            description="播放过半后按流量条件仅预解析下一首地址，切到后台自动取消"
             :checked="settingsState.preloadNextTrack"
             @toggle="updateSettings({ preloadNextTrack: !settingsState.preloadNextTrack })"
           />

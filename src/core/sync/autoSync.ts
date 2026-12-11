@@ -1,5 +1,6 @@
 import { Capacitor } from '@capacitor/core'
 import { logEvent } from '../logs'
+import { dataSaverAllowsNetwork, settingsState } from '../settings'
 import { setSyncKeepAlive, supportsSyncKeepAlive, syncKeepAliveStatus } from '../native/syncKeepAlive'
 import { getSyncStatus, listConnections, syncNow, type WebDavConnection, type WebDavSyncStatus } from './webdav'
 
@@ -21,7 +22,9 @@ export function nextAutoSyncTarget(
   for (const connection of connections) {
     const status = readStatus(connection)
     if (!status.enabled) continue
-    const intervalMs = Math.max(1, Math.min(60, Number(status.autoSyncMinutes) || 3)) * 60_000
+    const configured = Math.max(1, Math.min(60, Number(status.autoSyncMinutes) || 3))
+    const minutes = settingsState.dataSaver ? Math.max(15, configured) : configured
+    const intervalMs = minutes * 60_000
     const lastAttempt = Number(status.lastAttemptAt)
     const dueAt = Number.isFinite(lastAttempt) && lastAttempt > 0 ? lastAttempt + intervalMs : now
     return { connection, status, dueAt, intervalMs }
@@ -67,6 +70,7 @@ async function tick(): Promise<void> {
   await ensureKeepAlive(Boolean(target))
   if (!target) return
   if (typeof navigator !== 'undefined' && navigator.onLine === false) return
+  if (!dataSaverAllowsNetwork()) return
   if (Date.now() < target.dueAt) return
 
   busy = true

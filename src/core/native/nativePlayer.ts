@@ -39,7 +39,41 @@ interface NativePlayerPluginType {
 }
 
 const NativePlayer = registerPlugin<NativePlayerPluginType>('NativePlayer')
+const ACTIVE_KEY = 'ceru.nativePlayer.active.v1'
+const CRASH_GUARD_MS = 24 * 60 * 60 * 1000
 let availability: Promise<boolean> | null = null
+
+export function markNativePlaybackActive(id: string): void {
+  try {
+    localStorage.setItem(ACTIVE_KEY, JSON.stringify({ id, at: Date.now() }))
+  } catch {}
+}
+
+export function clearNativePlaybackActive(): void {
+  try {
+    localStorage.removeItem(ACTIVE_KEY)
+  } catch {}
+}
+
+/** A marker left behind means the last native playback did not shut down cleanly. */
+export function nativePlayerCrashGuardActive(): boolean {
+  try {
+    const raw = localStorage.getItem(ACTIVE_KEY)
+    if (!raw) return false
+    const saved = JSON.parse(raw) as { at?: number }
+    if (!Number.isFinite(saved.at)) {
+      clearNativePlaybackActive()
+      return false
+    }
+    if (Date.now() - Number(saved.at) > CRASH_GUARD_MS) {
+      clearNativePlaybackActive()
+      return false
+    }
+    return true
+  } catch {
+    return false
+  }
+}
 
 export function nativePlayerAvailable(): Promise<boolean> {
   if (!Capacitor.isNativePlatform()) return Promise.resolve(false)

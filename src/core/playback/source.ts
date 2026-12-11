@@ -1,6 +1,7 @@
 import { Capacitor } from '@capacitor/core'
 import { allProviders, invokeProvider, type ProviderHandle } from '../plugin/manager'
 import { playbackQualityCandidates } from '../quality'
+import { settingsState } from '../settings'
 import { localAudioUrl, openAudioStream } from '../cache/audioCache'
 import type { Track } from '../track'
 import { isWebDavTrack, resolveWebDavTrackSource } from '../sync/webdavMedia'
@@ -30,7 +31,7 @@ export function trackQualityCandidates(track: Track, requested = ''): Array<stri
   if (!provider) throw new Error('音源插件未启用')
   const order = provider.qualities.length ? provider.qualities : track.qualities
   const available = [...new Set([...provider.qualities, ...track.qualities])]
-  const primary = playbackQualityCandidates(order, available, requested)
+  const primary = playbackQualityCandidates(order, available, settingsState.dataSaver ? '' : requested)
   const full = playbackQualityCandidates(order, available, '')
   const result: Array<string | undefined> = []
   const seen = new Set<string>()
@@ -89,11 +90,18 @@ function hydratedRef(track: Track): any {
     }
   }
 }
-export async function playableSource(track: Track, requestedQuality = '', signal?: AbortSignal): Promise<TrackSource> {
-  const source = await resolveTrackSource(track, requestedQuality, signal)
+/** URL-only resolution used by next-track preloading; no blob or stream is opened. */
+export async function preloadTrackSource(track: Track, requestedQuality = '', signal?: AbortSignal): Promise<TrackSource> {
+  return resolveTrackSource(track, requestedQuality, signal)
+}
+
+/** Turn a resolved source into something an <audio> / ExoPlayer instance can consume. */
+export async function prepareTrackSource(source: TrackSource, signal?: AbortSignal): Promise<TrackSource> {
   signal?.throwIfAborted()
   if (!source.headers || !Object.keys(source.headers).length) return source
-  if (Capacitor.isNativePlatform()) return { ...source, ...await openAudioStream(source.url, source.headers, signal) }
+  if (Capacitor.isNativePlatform()) {
+    return { ...source, ...await openAudioStream(source.url, source.headers, signal, settingsState.playbackCache) }
+  }
   // The browser runner cannot stream a custom-header request into an <audio> element.
   const response = await fetch(source.url, { headers: source.headers, signal })
   if (!response.ok) throw new Error('音频下载失败: HTTP ' + response.status)
@@ -101,4 +109,9 @@ export async function playableSource(track: Track, requestedQuality = '', signal
   signal?.throwIfAborted()
   const url = URL.createObjectURL(blob)
   return { ...source, url, release: () => URL.revokeObjectURL(url) }
+}
+
+export async function playableSource(track: Track, requestedQuality = '', signal?: AbortSignal): Promise<TrackSource> {
+  const source = await resolveTrackSource(track, requestedQuality, signal)
+  return prepareTrackSource(source, signal)
 }

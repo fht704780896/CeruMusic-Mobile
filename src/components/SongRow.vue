@@ -101,7 +101,7 @@ function formatDuration(ms: number): string {
     <span v-else-if="showIndex" class="idx">{{ String(index + 1).padStart(2, '0') }}</span>
 
     <div v-if="showCover" class="cover">
-      <TrackArtwork :track="track" />
+      <TrackArtwork :track="track" :size="150" />
     </div>
 
     <div class="meta-wrap">

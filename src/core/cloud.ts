@@ -102,6 +102,23 @@ async function apiGet(path: string, version: number): Promise<any> {
   return unwrap(response.data)
 }
 
+async function fetchCloudDirectory(version: number): Promise<CloudPlaylist[]> {
+  const data = await apiGet('/user-songlist', version)
+  const list = Array.isArray(data) ? data : data?.items
+  if (!Array.isArray(list) || list.some((item) => !item || item.id == null || String(item.id) === '')) {
+    throw new Error('云歌单目录格式错误，请重试')
+  }
+  return list.map((item) => ({
+    id: String(item.id),
+    name: item.name || '未命名歌单',
+    describe: item.describe,
+    cover: item.cover,
+    filePath: item.filePath,
+    localId: item.localId,
+    updatedAt: item.updatedAt
+  }))
+}
+
 export async function fetchCloudPlaylists(): Promise<CloudPlaylist[]> {
   const request = ++directoryRequest
   const version = getAuthSessionVersion()
@@ -112,20 +129,7 @@ export async function fetchCloudPlaylists(): Promise<CloudPlaylist[]> {
   cloudState.loading = true
   cloudState.error = ''
   try {
-    const data = await apiGet('/user-songlist', version)
-    const list = Array.isArray(data) ? data : data?.items
-    if (!Array.isArray(list) || list.some((item) => !item || item.id == null || String(item.id) === '')) {
-      throw new Error('云歌单目录格式错误，请重试')
-    }
-    const playlists: CloudPlaylist[] = list.map((item) => ({
-      id: String(item.id),
-      name: item.name || '未命名歌单',
-      describe: item.describe,
-      cover: item.cover,
-      filePath: item.filePath,
-      localId: item.localId,
-      updatedAt: item.updatedAt
-    }))
+    const playlists = await fetchCloudDirectory(version)
     if (request !== directoryRequest) return cloudState.playlists
     cloudState.playlists = playlists
     return cloudState.playlists
@@ -302,10 +306,12 @@ export interface ImportResult {
   undo(): void
 }
 
-async function currentCloudPlaylist(cloud: CloudPlaylist, version: number): Promise<CloudPlaylist> {
-  const data = await apiGet('/user-songlist', version)
-  const list = Array.isArray(data) ? data : data?.items
-  if (!Array.isArray(list)) throw new Error('云歌单目录格式错误，本机歌单未更新')
+async function currentCloudPlaylist(
+  cloud: CloudPlaylist,
+  version: number,
+  directory?: CloudPlaylist[]
+): Promise<CloudPlaylist> {
+  const list = directory ?? await fetchCloudDirectory(version)
   const current = list.find(item => item && String(item.id) === cloud.id)
   if (!current) throw new Error('云端歌单已删除或不可访问，本机歌单未更新')
   if (typeof current.updatedAt !== 'string' || !Number.isFinite(Date.parse(current.updatedAt))) {
@@ -324,7 +330,8 @@ function updateImportState(): void {
 
 export function importCloudPlaylist(
   cloud: CloudPlaylist,
-  options: { replaceLocalChanges?: boolean } = {}
+  options: { replaceLocalChanges?: boolean } = {},
+  directory?: CloudPlaylist[]
 ): Promise<ImportResult> {
   const version = getAuthSessionVersion()
   const key = `${version}:${cloud.id}`
@@ -336,9 +343,11 @@ export function importCloudPlaylist(
     if (typeof ownerId !== 'string' || !ownerId.trim()) {
       throw new Error('无法确认当前账号身份，原歌单未修改；请重新登录')
     }
-    const current = await currentCloudPlaylist(cloud, version)
+    // 调用方可传入刚读过的目录，省掉导入开始时的重复读取；结束时仍重新校验一次版本。
+    const current = await currentCloudPlaylist(cloud, version, directory)
     const songs = await fetchCloudTracks(cloud.id, version)
-    if ((await currentCloudPlaylist(cloud, version)).updatedAt !== current.updatedAt) {
+    const latest = await currentCloudPlaylist(cloud, version, await fetchCloudDirectory(version))
+    if (latest.updatedAt !== current.updatedAt) {
       throw new Error('云端歌单在读取期间发生变化，请重试；本机歌单未更新')
     }
     const converted = songs.map(cloudSongToTrack)
@@ -367,7 +376,7 @@ export async function importAllCloudPlaylists(): Promise<{
   for (const cloud of directory) {
     assertSession(version)
     try {
-      const result = await importCloudPlaylist(cloud)
+      const result = await importCloudPlaylist(cloud, {}, directory)
       playlists += 1
       tracks += result.total
     } catch (error: any) {

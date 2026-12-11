@@ -256,7 +256,9 @@ watch([() => authState.authenticated, () => authState.user?.sub], ([loggedIn]) =
                 v-if="cloud.cover && cloud.cover !== 'default-cover'"
                 :src="cloud.cover"
                 alt=""
-               
+                loading="lazy"
+                decoding="async"
+                referrerpolicy="no-referrer"
                 @error="($event.target as HTMLImageElement).src = '/default-cover.png'"
               />
               <Icon v-else name="music" :size="18" />

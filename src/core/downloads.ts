@@ -2,8 +2,8 @@ import { reactive } from 'vue'
 import { Capacitor } from '@capacitor/core'
 import { Directory, Filesystem } from '@capacitor/filesystem'
 import { resolveTrackSource } from './playback/source'
-import { settingsState } from './settings'
-import { qualityLabel } from './quality'
+import { dataSaverAllowsNetwork, settingsState } from './settings'
+import { playbackQualityCandidates, qualityLabel } from './quality'
 import type { Track } from './track'
 import { Downloader, type DownloadProgressEvent } from './native/plugins'
 import { idb } from './storage/idb'
@@ -318,10 +318,15 @@ async function runTask(task: DownloadTask): Promise<void> {
   }
 }
 
-export function downloadTrack(
-  track: Track,
-  quality = settingsState.downloadQuality || settingsState.quality
-): DownloadTask {
+function downloadQualityFor(track: Track, requested = ''): string {
+  const quality = requested || settingsState.downloadQuality || settingsState.quality
+  if (!settingsState.dataSaver || !track.qualities?.length) return quality
+  return playbackQualityCandidates(track.qualities, track.qualities, '')[0] || quality
+}
+
+export function downloadTrack(track: Track, requested = ''): DownloadTask | null {
+  if (!dataSaverAllowsNetwork()) return null
+  const quality = downloadQualityFor(track, requested)
   const existing = taskFor(track)
   if (existing && existing.status === 'completed') return existing
   if (existing && (existing.status === 'downloading' || existing.status === 'queued')) {
@@ -358,16 +363,13 @@ export function downloadTrack(
   return task
 }
 
-export function downloadTracks(
-  tracks: Track[],
-  quality = settingsState.downloadQuality || settingsState.quality
-): number {
+export function downloadTracks(tracks: Track[], quality = ''): number {
+  if (!dataSaverAllowsNetwork()) return 0
   let started = 0
   for (const track of tracks) {
     const task = taskFor(track)
     if (task?.status === 'completed') continue
-    downloadTrack(track, quality)
-    started += 1
+    if (downloadTrack(track, quality)) started += 1
   }
   return started
 }

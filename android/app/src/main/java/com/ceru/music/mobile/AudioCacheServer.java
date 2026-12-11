@@ -40,6 +40,8 @@ import java.util.regex.Pattern;
 public class AudioCacheServer {
     private static final int BUFFER = 64 * 1024;
     private static final long PART_META_MAX_AGE_MS = 7L * 24 * 60 * 60 * 1000;
+    /** Header-bearing streams may carry short-lived credentials; keep their disk copy fresh. */
+    private static final long STREAM_CACHE_TTL_MS = 7L * 24 * 60 * 60 * 1000;
     private static final Pattern HEADER_NAME = Pattern.compile("[!#$%&'*+.^_`|~0-9a-zA-Z-]{1,128}");
     private static final Pattern HEADER_VALUE = Pattern.compile("[^\\x00-\\x08\\x0a-\\x1f\\x7f]*");
     private static final Pattern BLOCKED_HEADER = Pattern.compile(
@@ -206,6 +208,22 @@ public class AudioCacheServer {
                     return;
                 }
                 try {
+                    boolean cacheable = "1".equals(query.get("c"));
+                    File cacheFile = cacheable
+                            ? new File(dir, sha1(cacheKey(stream)) + ".bin") : null;
+                    if (cacheFile != null && cacheFile.isFile() && cacheFile.length() > 0
+                            && System.currentTimeMillis() - cacheFile.lastModified() <= STREAM_CACHE_TTL_MS) {
+                        serveFile(out, cacheFile, range, head, extensionOf(stream.upstream.toExternalForm()));
+                        touch(cacheFile);
+                        return;
+                    }
+                    if (cacheFile != null && cacheFile.isFile()) deleteCache(cacheFile);
+                    boolean fullRange = range == null || range.isEmpty()
+                            || range.replace(" ", "").matches("bytes=0+-[0-9]*");
+                    if (cacheFile != null && fullRange && !head) {
+                        downloadAndServe(out, stream.upstream.toExternalForm(), cacheFile, false, stream);
+                        return;
+                    }
                     proxy(out, stream.upstream.toExternalForm(), range, head, stream);
                 } finally {
                     stream.detach(client);
@@ -252,7 +270,7 @@ public class AudioCacheServer {
                 proxy(out, upstream, null, true, null);
                 return;
             }
-            downloadAndServe(out, upstream, cacheFile, range != null && !range.isEmpty());
+            downloadAndServe(out, upstream, cacheFile, range != null && !range.isEmpty(), null);
         } catch (Throwable ignored) {
             // 客户端提前关闭连接很正常，静默结束
             }
@@ -426,13 +444,16 @@ public class AudioCacheServer {
         }
     }
 
-    private void downloadAndServe(OutputStream out, String upstream, File cacheFile, boolean partial) throws IOException {
+    private void downloadAndServe(OutputStream out, String upstream, File cacheFile, boolean partial,
+                                  StreamRequest stream) throws IOException {
         File part = new File(cacheFile.getAbsolutePath() + ".part");
         File metaFile = new File(cacheFile.getAbsolutePath() + ".part.meta");
         PartMeta meta = readMeta(metaFile, upstream);
         long partLength = meta == null || !part.isFile() ? 0L : part.length();
 
-        if (partLength > 0 && (meta.contentLength <= 0 || partLength < meta.contentLength)) {
+        // Credentials in stream headers may have changed; never resume an old partial stream.
+        if (stream != null && partLength > 0) truncate(part);
+        if (stream == null && partLength > 0 && (meta.contentLength <= 0 || partLength < meta.contentLength)) {
             Map<String, String> headers = new HashMap<>();
             if (meta.etag != null && !meta.etag.isEmpty()) {
                 headers.put("If-Range", meta.etag);
@@ -462,15 +483,18 @@ public class AudioCacheServer {
             // 上游忽略 Range 或校验失败：清空半截文件，从头下载。
             truncate(part);
         }
-        downloadFresh(out, upstream, part, metaFile, cacheFile, partial);
+        downloadFresh(out, upstream, part, metaFile, cacheFile, partial, stream);
     }
 
     private void downloadFresh(OutputStream out, String upstream, File part, File metaFile,
-                               File cacheFile, boolean partial) throws IOException {
-        HttpURLConnection connection = open(upstream, null, "GET");
+                               File cacheFile, boolean partial, StreamRequest stream) throws IOException {
+        HttpURLConnection connection = stream == null ? open(upstream, null, "GET") : openStream(stream, null, "GET");
+        if (stream != null) stream.attach(connection);
         int code = connection.getResponseCode();
         if (code != 200 && code != 206) {
+            if (code == 403 || code == 404 || code == 410) deleteCache(cacheFile);
             writeError(out, 502, "upstream " + code);
+            if (stream != null) stream.detach(connection);
             connection.disconnect();
             return;
         }
@@ -492,6 +516,7 @@ public class AudioCacheServer {
             out.write(response.toString().getBytes(StandardCharsets.UTF_8));
             out.flush();
         } catch (IOException error) {
+            if (stream != null) stream.detach(connection);
             connection.disconnect();
             throw error;
         }
@@ -515,6 +540,7 @@ public class AudioCacheServer {
             // 用户拖动进度条会中断连接；半截文件和 meta 都保留给下次续传。
             complete = false;
         } finally {
+            if (stream != null) stream.detach(connection);
             connection.disconnect();
             if (complete) finishPart(part, metaFile, cacheFile);
         }
@@ -840,6 +866,32 @@ public class AudioCacheServer {
             result.put(pair.substring(0, equals), pair.substring(equals + 1));
         }
         return result;
+    }
+
+    /** URL + sorted headers decides the cache identity; credentials never enter the filename. */
+    private static String cacheKey(StreamRequest stream) {
+        StringBuilder key = new StringBuilder(stream.upstream.toExternalForm());
+        java.util.List<String> names = new java.util.ArrayList<>(stream.headers.keySet());
+        java.util.Collections.sort(names);
+        for (String name : names) key.append('\n').append(name).append(':').append(stream.headers.get(name));
+        return key.toString();
+    }
+
+    private static String extensionOf(String url) {
+        String path = url.split("\\?", 2)[0].split("#", 2)[0];
+        java.util.regex.Matcher matcher = Pattern.compile("\\.(flac|m4a|aac|mp4|ogg|opus|wav|mp3)$",
+                Pattern.CASE_INSENSITIVE).matcher(path);
+        return matcher.find() ? matcher.group(1).toLowerCase(Locale.ROOT) : "";
+    }
+
+    private static void deleteCache(File file) {
+        String base = file.getAbsolutePath();
+        //noinspection ResultOfMethodCallIgnored
+        new File(base + ".part").delete();
+        //noinspection ResultOfMethodCallIgnored
+        new File(base + ".part.meta").delete();
+        //noinspection ResultOfMethodCallIgnored
+        file.delete();
     }
 
     static String sha1(String input) {

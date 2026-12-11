@@ -170,7 +170,7 @@ function openImport(): void {
 
       <section class="profile">
         <button class="profile-main" aria-label="登录澜音账号与云端歌单" @click="router.push('/cloud')">
-          <img class="avatar" :src="profileAvatar" alt="" @error="($event.target as HTMLImageElement).src = '/logo.png'" />
+          <img class="avatar" :src="profileAvatar" alt="" decoding="async" referrerpolicy="no-referrer" @error="($event.target as HTMLImageElement).src = '/logo.png'" />
           <span class="profile-copy">
             <strong>{{ profileName }}</strong>
             <small>{{ profileSub }}</small>

@@ -4,6 +4,7 @@ import { httpRequest } from './net'
 import { Downloader, External, type DownloadProgressEvent } from './native/plugins'
 import { notify } from './plugin/manager'
 import { compareVersions } from './version'
+import { settingsState } from './settings'
 import {
   DEFAULT_BACKUP,
   DEFAULT_PRIMARY,
@@ -191,7 +192,8 @@ export function checkForUpdate(options: { force?: boolean; silent?: boolean } = 
   // 冷启动、前台和手动检查并发时等待同一次请求，不能把旧缓存当成新结果。
   if (pendingCheck) return pendingCheck
   const force = options.force ?? false
-  if (!force && Date.now() - updateState.lastChecked < CHECK_INTERVAL) {
+  const interval = settingsState.dataSaver ? CHECK_INTERVAL * 6 : CHECK_INTERVAL
+  if (!force && Date.now() - updateState.lastChecked < interval) {
     return Promise.resolve(updateState.latest)
   }
   pendingCheck = fetchAndStoreUpdate(options)

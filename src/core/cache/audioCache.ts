@@ -61,15 +61,24 @@ export async function cachedAudioUrl(url: string): Promise<string> {
   return `${target.base}/cache?t=${target.token}&u=${encodeURIComponent(url)}${suffix}`
 }
 
-/** Header-bearing streams bypass the disk cache regardless of its setting. */
-export async function openAudioStream(url: string, headers: Record<string, string>, signal?: AbortSignal) {
+/**
+ * Header-bearing streams can opt into the same disk cache as /cache.
+ * The native side hashes URL + sorted headers, so credentials never enter the filename.
+ */
+export async function openAudioStream(
+  url: string,
+  headers: Record<string, string>,
+  signal?: AbortSignal,
+  cacheable = false
+) {
   const target = await ensureEndpoint()
   signal?.throwIfAborted()
   if (!target) throw new Error('本机音频代理未启动')
   const { id } = await NativeAudioCache.registerStream({ url, headers })
   const release = () => { void NativeAudioCache.releaseStream({ id }).catch(() => undefined) }
   if (signal?.aborted) { release(); signal.throwIfAborted() }
-  return { url: `${target.base}/stream?t=${target.token}&s=${id}`, release }
+  const suffix = cacheable ? '&c=1' : ''
+  return { url: `${target.base}/stream?t=${target.token}&s=${id}${suffix}`, release }
 }
 
 /**

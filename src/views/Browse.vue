@@ -238,7 +238,7 @@ onBeforeUnmount(() => { requestSeq += 1; categorySeq += 1 })
         </template>
       </template>
       <template v-else>
-        <section class="browse-hero"><img :src="artwork" alt="" @error="($event.target as HTMLImageElement).src = '/default-cover.png'" /><div><h2 class="clamp-2">{{ title }}</h2><p>{{ providerName }}</p><span>{{ tracks.length }} 首<template v-if="tracks.length"> · {{ ended ? '已全部加载' : '可继续加载' }}</template></span></div></section>
+        <section class="browse-hero"><img :src="artwork" alt="" decoding="async" referrerpolicy="no-referrer" @error="($event.target as HTMLImageElement).src = '/default-cover.png'" /><div><h2 class="clamp-2">{{ title }}</h2><p>{{ providerName }}</p><span>{{ tracks.length }} 首<template v-if="tracks.length"> · {{ ended ? '已全部加载' : '可继续加载' }}</template></span></div></section>
         <div class="browse-toolbar"><button class="browse-play-all" :disabled="!tracks.length" @click="playAll"><span><Icon name="play" :size="16" /></span>播放全部<small>({{ tracks.length }})</small></button><span>{{ kindLabel }}</span></div>
         <div v-if="loading || pluginState.loading" class="pad mt10" aria-live="polite"><div v-for="row in 6" :key="row" class="skelrow"><span class="skeleton skelcov" /><span class="skellines"><span class="skeleton skelt" /><span class="skeleton skela" /></span></div><p class="meta mt12">正在加载「{{ title }}」…</p></div>
         <div v-else-if="failure" class="empty"><div class="glyph"><Icon name="warning" :size="32" /></div><h3>没能打开这个{{ kindLabel }}</h3><p>{{ error }}</p><div class="row g8 mt8"><button class="btn btn-ghost btn-sm" @click="goBack">返回</button><button class="btn btn-primary btn-sm" @click="load()">重试</button></div></div>

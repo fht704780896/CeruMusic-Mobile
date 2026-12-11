@@ -57,9 +57,10 @@ export function registerDownloadHostHooks(): void {
         for (const ref of refs) {
           const track = findTrack(ref)
           if (!track) continue
-          tasks.push(toSdkTask(downloadTrack(track, request.quality ?? '')))
+          const task = downloadTrack(track, request.quality ?? '')
+          if (task) tasks.push(toSdkTask(task))
         }
-        if (!tasks.length) throw new Error('没有找到可下载的歌曲，请先在应用内播放或收藏')
+        if (!tasks.length) throw new Error('没有可下载的歌曲：请先在应用内播放或收藏，省流模式下还需连接 Wi-Fi')
         return tasks
       },
       pause: (args: any[]) => {

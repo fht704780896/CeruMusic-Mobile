@@ -112,7 +112,7 @@ async function remove(): Promise<void> {
 function downloadAll(): void {
   const tracks = displayTracks.value
   const started = downloadTracks(tracks)
-  notify(started ? `已加入下载队列：${started} 首` : '这个歌单里的歌曲都已下载')
+  notify(started ? `已加入下载队列：${started} 首` : '没有新增下载：省流模式需 Wi-Fi，或歌曲已下载')
 }
 
 function enterSelection(): void {
@@ -145,7 +145,7 @@ function batchDownload(): void {
   const tracks = selectedTracks.value
   if (!tracks.length) return
   const started = downloadTracks(tracks)
-  notify(started ? `已加入下载队列：${started} 首` : '选中的歌曲都已下载')
+  notify(started ? `已加入下载队列：${started} 首` : '没有新增下载：省流模式需 Wi-Fi，或歌曲已下载')
   exitSelection()
 }
 
@@ -208,7 +208,7 @@ onMounted(() => {
         <template v-if="playlist">
           <section class="hero">
             <div class="hero-cover">
-              <img :src="coverArt || '/default-cover.png'" alt="" @error="($event.target as HTMLImageElement).src = '/default-cover.png'" />
+              <img :src="coverArt || '/default-cover.png'" alt="" decoding="async" referrerpolicy="no-referrer" @error="($event.target as HTMLImageElement).src = '/default-cover.png'" />
             </div>
             <div class="hero-copy">
               <h1 class="hero-title">{{ playlist.name }}</h1>

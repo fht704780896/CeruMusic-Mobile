@@ -322,7 +322,7 @@ const pull = usePullToRefresh(async () => {
 
       <button v-if="spotlight" class="spotlight" @click="openChart(spotlight)">
         <span class="spotlight-copy"><small>{{ providerName }} · 精选</small><strong class="clamp-2">{{ spotlight.title }}</strong><span>{{ spotlight.playlist?.author || countOf(spotlight) }}<Icon name="chevron" :size="13" /></span></span>
-        <img :src="artworkOf(spotlight)" alt="" @error="($event.target as HTMLImageElement).src = '/default-cover.png'" />
+        <img :src="artworkOf(spotlight)" alt="" decoding="async" referrerpolicy="no-referrer" @error="($event.target as HTMLImageElement).src = '/default-cover.png'" />
         <span class="spotlight-go"><Icon name="play" :size="15" /></span>
       </button>
 

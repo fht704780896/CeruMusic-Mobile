@@ -58,7 +58,7 @@ onMounted(() => {
       <button class="mini-track" :aria-label="`打开播放器：${track!.title}`" @click="openPlayer()">
       <div class="cover" ref="cover">
         <TrackArtwork
-          :track="track!" :eager="true"
+          :track="track!" :eager="true" :size="150"
           class="mini-record"
           :class="{ playing: playerState.playing && !playerState.loading }"
           alt=""

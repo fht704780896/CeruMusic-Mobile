@@ -56,7 +56,7 @@ export function qualityLabel(quality: string | null | undefined): string {
 }
 
 export function qualityDescription(quality: string | null | undefined): string {
-  if (!quality) return '自动选择当前歌曲可用的最高音质'
+  if (!quality) return '自动从最低可用音质开始，逐步尝试更高音质'
   return DESCRIPTIONS[quality] ?? '由插件提供的自定义音质'
 }
 
@@ -95,8 +95,8 @@ export function availableQualities(): string[] {
 export function highestQuality(qualities: string[] | null | undefined): string { return sortedQualities(qualities || []).at(-1) || '' }
 
 /**
- * Resolve the quality sent to the plugin. An empty request means "highest
- * available"; otherwise pick the requested quality or the closest lower one.
+ * Resolve the quality sent to the plugin. An empty request means "try the
+ * lowest available first"; otherwise pick the requested quality or the closest lower one.
  */
 /** Normalize known qualities regardless of provider/list ordering; preserve custom tier order. */
 export function sortedQualities(values: string[], declaredOrder = values): string[] {
@@ -112,8 +112,8 @@ export function selectPlaybackQuality(order: string[], available: string[], requ
   const requestedRank = complete.indexOf(requested)
   return choices.filter(q => complete.indexOf(q) <= requestedRank).at(-1) || choices[0]
 }
-/** Automatic playback tries highest to lowest. Manual selection stays a single requested tier. */
+/** Automatic playback tries lowest to highest. Manual selection stays a single requested tier. */
 export function playbackQualityCandidates(order: string[], available: string[], requested = ''): Array<string | undefined> {
   const choices = sortedQualities(available.length ? available : order, order)
-  return requested ? [selectPlaybackQuality(order, available, requested)] : choices.length ? choices.reverse() : [undefined]
+  return requested ? [selectPlaybackQuality(order, available, requested)] : choices.length ? [...choices] : [undefined]
 }

@@ -31,7 +31,7 @@ import { isFavorite, toggleFavorite } from '@/core/library'
 import { sungCharCount } from '@/core/lyrics/timeline'
 import { settingsState, updateSettings } from '@/core/settings'
 import { qualityLabel } from '@/core/quality'
-import { downloadTrack, isDownloaded } from '@/core/downloads'
+import { downloadTrack, downloadTracks, isDownloaded } from '@/core/downloads'
 import { notify } from '@/core/plugin/manager'
 import { SPEED_OPTIONS, LYRIC_SCALES } from '@/core/constants'
 import { setBackGuard } from '@/core/native/backGuard'
@@ -61,6 +61,10 @@ function addCurrentToPlaylist(): void {
   playlistTrack.value = track.value
 }
 const queueFilter = ref<'next' | 'played' | 'all'>('next')
+const queueSelection = ref(false)
+const selectedQueueIndexes = ref<Set<number>>(new Set())
+const batchPlaylistTracks = ref<Track[]>([])
+const batchPlaylistFirst = computed(() => batchPlaylistTracks.value[0])
 
 const activeLineCharCount = computed(() => {
   const index = playerState.activeLyric
@@ -149,9 +153,9 @@ function downloadCurrent(): void {
     notify('这首歌已经下载好了')
     return
   }
-  downloadTrack(track.value)
+  const started = downloadTrack(track.value)
   closeSettings()
-  notify('已加入下载队列')
+  notify(started ? '已加入下载队列' : '省流模式下仅允许 Wi-Fi 下载')
 }
 
 function lyricSeek(line: { startTimeMs: number }): void {
@@ -326,6 +330,62 @@ const queueRows = computed(() =>
     })
 )
 
+const selectedQueueTracks = computed(() =>
+  playerState.queue.filter((_, index) => selectedQueueIndexes.value.has(index))
+)
+const allVisibleSelected = computed(() =>
+  queueRows.value.length > 0 && queueRows.value.every(row => selectedQueueIndexes.value.has(row.index))
+)
+
+function clearQueueSelection(): void {
+  selectedQueueIndexes.value = new Set()
+}
+
+function exitQueueSelection(): void {
+  queueSelection.value = false
+  clearQueueSelection()
+}
+
+function enterQueueSelection(): void {
+  if (!queueRows.value.length) return
+  clearQueueSelection()
+  queueSelection.value = true
+}
+
+function toggleQueueSelect(index: number): void {
+  if (!queueSelection.value) return
+  const selected = new Set(selectedQueueIndexes.value)
+  if (selected.has(index)) selected.delete(index)
+  else selected.add(index)
+  selectedQueueIndexes.value = selected
+}
+
+function toggleQueueSelectAll(): void {
+  if (!queueSelection.value) return
+  selectedQueueIndexes.value = allVisibleSelected.value
+    ? new Set()
+    : new Set(queueRows.value.map(row => row.index))
+}
+
+function closeQueue(): void {
+  showQueue.value = false
+  exitQueueSelection()
+}
+
+function openQueueBatchPlaylist(): void {
+  const tracks = selectedQueueTracks.value
+  if (!tracks.length) return
+  batchPlaylistTracks.value = [...tracks]
+}
+
+function batchDownloadQueue(): void {
+  const tracks = selectedQueueTracks.value
+  if (!tracks.length) return
+  const started = downloadTracks(tracks)
+  notify(started ? `已加入下载队列：${started} 首` : '没有新增下载：省流模式需 Wi-Fi，或歌曲已下载')
+  exitQueueSelection()
+}
+
 const queueRemaining = computed(() => {
   const list = playerState.queue.slice(playerState.index)
   const seconds = list.reduce((sum, item) => sum + (item.durationMs || 0) / 1000, 0)
@@ -388,12 +448,15 @@ watch(track, (value) => {
   lyricFollowing.value = true
   if (!value) {
     closeLyrics()
-    showQueue.value = false
+    closeQueue()
     void router.replace('/')
   }
 })
-watch(() => [showQueue.value, showQuality.value, showSettings.value, playlistTrack.value], () => {
-  if (showQueue.value || showQuality.value || showSettings.value || playlistTrack.value) cancelPlayerMorph()
+watch(queueFilter, clearQueueSelection)
+watch(showQueue, value => { if (!value) exitQueueSelection() })
+watch(() => playerState.queue.length, clearQueueSelection)
+watch(() => [showQueue.value, showQuality.value, showSettings.value, playlistTrack.value, batchPlaylistFirst.value], () => {
+  if (showQueue.value || showQuality.value || showSettings.value || playlistTrack.value || batchPlaylistFirst.value) cancelPlayerMorph()
   if (showLyrics.value) pokeLyrics()
 })
 watch(() => route.query.panel, (panel) => {
@@ -415,6 +478,14 @@ onMounted(() => {
   setBackGuard(() => {
     if (playlistTrack.value) {
       playlistTrack.value = null
+      return true
+    }
+    if (batchPlaylistTracks.value.length) {
+      batchPlaylistTracks.value = []
+      return true
+    }
+    if (queueSelection.value) {
+      exitQueueSelection()
       return true
     }
     if (showLyrics.value) {
@@ -458,7 +529,7 @@ onUnmounted(() => {
     @touchend="onTouchEnd"
   >
     <div class="p-bg">
-      <img :src="track.artwork || '/default-cover.png'" alt="" />
+      <img :src="track.artwork || '/default-cover.png'" alt="" decoding="async" referrerpolicy="no-referrer" />
       <div class="p-veil" />
     </div>
 
@@ -554,6 +625,15 @@ onUnmounted(() => {
     <Teleport to="body"><transition name="sheet-pop">
       <SongActionsSheet v-if="playlistTrack" :track="playlistTrack" initial-view="playlist" @close="playlistTrack = null" />
     </transition></Teleport>
+    <Teleport to="body"><transition name="sheet-pop">
+      <SongActionsSheet
+        v-if="batchPlaylistFirst"
+        :track="batchPlaylistFirst"
+        :tracks="batchPlaylistTracks"
+        @done="exitQueueSelection"
+        @close="batchPlaylistTracks = []"
+      />
+    </transition></Teleport>
 
     <transition name="sheet-pop">
       <div v-if="showQuality" class="sheet-mask" @click.self="showQuality = false">
@@ -580,7 +660,7 @@ onUnmounted(() => {
       @wheel.passive="pokeLyrics"
     >
       <div class="ly-bg">
-        <img :src="track.artwork || '/default-cover.png'" alt="" />
+        <img :src="track.artwork || '/default-cover.png'" alt="" decoding="async" referrerpolicy="no-referrer" />
         <div class="ly-veil" />
       </div>
       <header class="ly-head">
@@ -700,9 +780,9 @@ onUnmounted(() => {
 
     <!-- 播放队列 -->
     <transition name="sheet-pop">
-      <div v-if="showQueue" class="sheet-mask q-mask" @click.self="showQueue = false">
-        <div class="scrim" @click="showQueue = false" />
-        <div class="sheet q-sheet" role="dialog" aria-modal="true" aria-label="播放队列" @keydown.esc="showQueue = false">
+      <div v-if="showQueue" class="sheet-mask q-mask" @click.self="closeQueue">
+        <div class="scrim" @click="closeQueue" />
+        <div class="sheet q-sheet" role="dialog" aria-modal="true" aria-label="播放队列" @keydown.esc="queueSelection ? exitQueueSelection() : closeQueue()">
         <div class="grab" />
         <div class="sh-head">
           <div>
@@ -711,7 +791,15 @@ onUnmounted(() => {
           </div>
           <div class="row g6">
             <button class="iconbtn quiet" aria-label="队列播放或暂停" @click="togglePlay"><span v-if="playerState.loading" class="p-spin" /><Icon v-else :name="playerState.playing ? 'pause' : 'play'" :size="22" /></button>
-            <button class="iconbtn quiet" aria-label="关闭队列" @click="showQueue = false"><Icon name="close" :size="20" /></button>
+            <button
+              class="iconbtn quiet"
+              :aria-label="queueSelection ? '退出多选' : '多选'"
+              :disabled="!queueRows.length"
+              @click="queueSelection ? exitQueueSelection() : enterQueueSelection()"
+            >
+              <Icon :name="queueSelection ? 'close' : 'select'" :size="20" />
+            </button>
+            <button class="iconbtn quiet" aria-label="关闭队列" @click="closeQueue"><Icon name="close" :size="20" /></button>
           </div>
         </div>
 
@@ -727,16 +815,31 @@ onUnmounted(() => {
           </button>
         </div>
 
+        <div v-if="queueSelection" class="q-selhead">
+          <span>已选择 {{ selectedQueueTracks.length }} 首</span>
+          <button @click="toggleQueueSelectAll">{{ allVisibleSelected ? '取消全选' : '全选' }}</button>
+        </div>
+
         <div class="q-list">
           <div
             v-for="row in queueRows"
             :key="row.item.providerId + row.item.id + row.index"
             class="q-row"
-            :class="{ cur: row.index === playerState.index }"
+            :class="{ cur: row.index === playerState.index, selected: queueSelection && selectedQueueIndexes.has(row.index) }"
+            role="checkbox"
+            :aria-checked="queueSelection ? selectedQueueIndexes.has(row.index) : undefined"
           >
+            <button
+              v-if="queueSelection"
+              class="q-sel"
+              :aria-label="(selectedQueueIndexes.has(row.index) ? '取消选择 ' : '选择 ') + row.item.title"
+              @click.stop="toggleQueueSelect(row.index)"
+            >
+              <Icon v-if="selectedQueueIndexes.has(row.index)" name="check" :size="14" />
+            </button>
             <button class="q-track"
-            :aria-label="'播放 ' + row.item.title + ' - ' + row.item.artist"
-            @click="playQueue(row.index)"
+            :aria-label="(queueSelection ? '选择 ' : '播放 ') + row.item.title + ' - ' + row.item.artist"
+            @click="queueSelection ? toggleQueueSelect(row.index) : playQueue(row.index)"
             >
             <span class="q-idx num">
               <span v-if="row.index === playerState.index" class="wave"><i /><i /><i /><i /></span>
@@ -746,6 +849,9 @@ onUnmounted(() => {
               <img
                 :src="row.item.artwork || '/default-cover.png'"
                 alt=""
+                loading="lazy"
+                decoding="async"
+                referrerpolicy="no-referrer"
                 @error="($event.target as HTMLImageElement).src = '/default-cover.png'"
               />
             </div>
@@ -755,7 +861,7 @@ onUnmounted(() => {
             </div>
             <span class="q-dur num">{{ formatTime((row.item.durationMs || 0) / 1000) }}</span>
             </button>
-            <button class="iconbtn quiet q-del" aria-label="移出队列" @click.stop="removeFromQueue(row.index)">
+            <button v-if="!queueSelection" class="iconbtn quiet q-del" aria-label="移出队列" @click.stop="removeFromQueue(row.index)">
               <Icon name="close" :size="15" />
             </button>
           </div>
@@ -763,6 +869,15 @@ onUnmounted(() => {
             <div class="glyph"><Icon name="queue" :size="28" /></div>
             <p>{{ queueFilter === 'next' ? '队列里没有下一首了' : '这一栏还是空的' }}</p>
           </div>
+        </div>
+        <div v-if="queueSelection" class="q-selbar">
+          <button class="q-selcancel" @click="exitQueueSelection">取消</button>
+          <button class="q-selact primary" :disabled="!selectedQueueTracks.length" @click="openQueueBatchPlaylist">
+            <Icon name="folder" :size="18" /><span>加入歌单</span>
+          </button>
+          <button class="q-selact" :disabled="!selectedQueueTracks.length" @click="batchDownloadQueue">
+            <Icon name="download" :size="18" /><span>下载</span>
+          </button>
         </div>
         </div>
       </div>
@@ -1059,6 +1174,17 @@ onUnmounted(() => {
 .q-dur { flex: none; font-size: 11px; color: #7b8791; }
 .q-del { flex: none; width: 44px; height: 44px; }
 .empty.tight { padding: 26px 0; }
+.q-selhead { flex: none; display: flex; align-items: center; justify-content: space-between; padding: 0 20px 6px; font-size: 12px; color: #687481; }
+.q-selhead button { min-height: 40px; padding: 0 6px; color: #087b57; font-size: 12px; font-weight: 600; }
+.q-row.selected { background: #eefaf4; }
+.q-sel { display: grid; place-items: center; width: 26px; height: 26px; flex: none; padding: 0; border: 1.5px solid #b9c5c4; border-radius: 50%; background: #fff; color: #fff; }
+.q-row.selected .q-sel { border-color: #087b57; background: #087b57; }
+.q-selbar { flex: none; display: flex; align-items: center; gap: 8px; padding: 8px 14px 0; border-top: 1px solid #e5e9ec; background: #fff; }
+.q-selbar button { min-height: 44px; border-radius: 10px; font-size: 13px; }
+.q-selcancel { padding: 0 8px; color: #687481; }
+.q-selact { display: flex; align-items: center; justify-content: center; gap: 6px; flex: 1; color: #4c5661; background: #f3f5f6; }
+.q-selact.primary { color: #fff; background: #087b57; }
+.q-selact:disabled { opacity: .4; }
 
 /* 原有速度、歌词、定时与下载设置仍在同一个可滚动 Sheet 中。 */
 .ps { display: flex; flex-direction: column; max-height: calc(100vh - var(--safe-top) - 20px); max-height: calc(100dvh - var(--safe-top) - 20px); overflow: hidden; padding-bottom: 0; }
@@ -1098,6 +1224,8 @@ onUnmounted(() => {
   .q-row { gap: 6px; }
   .q-track { gap: 6px; }
   .q-dur { display: none; }
+  .q-selbar { padding-left: 10px; padding-right: 10px; }
+  .q-selact { gap: 4px; font-size: 12px; }
 }
 @media (prefers-reduced-motion: reduce) {
   .player *, .player *::after { animation-duration: .01ms !important; transition: none !important; }

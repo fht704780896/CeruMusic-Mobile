@@ -17,6 +17,7 @@ async function loadAutoSync() {
   const stubs = {
     '@capacitor/core': 'export const Capacitor = { isNativePlatform: () => false, getPlatform: () => "web" }\n',
     '../logs': 'export const logEvent = () => {}\n',
+    '../settings': 'export const settingsState = { dataSaver: false }\nexport const dataSaverAllowsNetwork = () => true\n',
     '../native/syncKeepAlive': 'export const supportsSyncKeepAlive = () => false\nexport const syncKeepAliveStatus = async () => false\nexport const setSyncKeepAlive = async () => {}\n',
     './webdav': 'export const listConnections = () => []\nexport const getSyncStatus = () => ({})\nexport const syncNow = async () => ({ summary: "" })\n'
   }
@@ -31,7 +32,7 @@ async function loadAutoSync() {
     plugins: [{
       name: 'ceru-auto-sync-test-stubs',
       setup(builder) {
-        builder.onResolve({ filter: /^(\.\.\/logs|\.\.\/native\/syncKeepAlive|\.\/webdav|@capacitor\/core)$/ }, args => ({
+        builder.onResolve({ filter: /^(\.\.\/logs|\.\.\/settings|\.\.\/native\/syncKeepAlive|\.\/webdav|@capacitor\/core)$/ }, args => ({
           path: args.path,
           namespace: 'ceru-auto-sync-test-stub'
         }))

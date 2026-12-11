@@ -4,6 +4,7 @@ import Icon from './Icon.vue'
 import type { Track } from '@/core/track'
 import {
   addTrackToPlaylist,
+  addTracksToPlaylist,
   createPlaylist,
   isFavorite,
   libraryState,
@@ -19,10 +20,12 @@ import {
 } from '@/core/downloads'
 import { notify } from '@/core/plugin/manager'
 
-const props = defineProps<{ track: Track; playlistId?: string; initialView?: 'menu' | 'playlist' }>()
-const emit = defineEmits<{ close: [] }>()
+const props = defineProps<{ track: Track; tracks?: Track[]; playlistId?: string; initialView?: 'menu' | 'playlist' }>()
+const emit = defineEmits<{ close: []; done: [] }>()
 
-const view = ref<'menu' | 'playlist'>(props.initialView ?? 'menu')
+const batch = computed(() => (props.tracks?.length ?? 0) > 0)
+const items = computed(() => batch.value ? props.tracks! : [props.track])
+const view = ref<'menu' | 'playlist'>(batch.value ? 'playlist' : (props.initialView ?? 'menu'))
 const newName = ref('')
 
 const downloaded = computed(() => isDownloaded(props.track))
@@ -48,8 +51,7 @@ function download(): void {
   } else if (downloading.value) {
     notify('这首歌正在下载中')
   } else {
-    downloadTrack(props.track)
-    notify('已加入下载队列')
+    notify(downloadTrack(props.track) ? '已加入下载队列' : '省流模式下仅允许 Wi-Fi 下载')
   }
   emit('close')
 }
@@ -68,8 +70,19 @@ function removeFromPlaylist(): void {
 }
 
 function addTo(playlist: LocalPlaylist): void {
-  const added = addTrackToPlaylist(playlist.id, props.track)
-  notify(added ? `已添加到「${playlist.name}」` : `「${playlist.name}」里已经有这首歌`)
+  if (batch.value) {
+    const { added, skipped } = addTracksToPlaylist(playlist.id, props.tracks!)
+    notify(
+      added
+        ? `已添加 ${added} 首到「${playlist.name}」${skipped ? `，跳过 ${skipped} 首重复` : ''}`
+        : `「${playlist.name}」里已经有这些歌`
+    )
+    if (added) emit('done')
+  } else {
+    const added = addTrackToPlaylist(playlist.id, props.track)
+    notify(added ? `已添加到「${playlist.name}」` : `「${playlist.name}」里已经有这首歌`)
+    if (added) emit('done')
+  }
   emit('close')
 }
 
@@ -77,8 +90,14 @@ function createAndAdd(): void {
   const name = newName.value.trim()
   if (!name) return
   const playlist = createPlaylist(name)
-  addTrackToPlaylist(playlist.id, props.track)
-  notify(`已创建「${name}」并添加`)
+  if (batch.value) {
+    const { added, skipped } = addTracksToPlaylist(playlist.id, props.tracks!)
+    notify(`已创建「${name}」并添加 ${added} 首${skipped ? `，跳过 ${skipped} 首重复` : ''}`)
+  } else {
+    addTrackToPlaylist(playlist.id, props.track)
+    notify(`已创建「${name}」并添加`)
+  }
+  emit('done')
   emit('close')
 }
 </script>
@@ -96,6 +115,8 @@ function createAndAdd(): void {
               <img
                 :src="track.artwork"
                 alt=""
+                decoding="async"
+                referrerpolicy="no-referrer"
                 @error="($event.target as HTMLImageElement).src = '/default-cover.png'"
               />
             </div>
@@ -156,7 +177,7 @@ function createAndAdd(): void {
           </button>
         </div>
 
-        <p class="hint truncate">{{ track.title }} · {{ track.artist }}</p>
+        <p class="hint truncate">{{ batch ? `已选择 ${items.length} 首歌曲` : `${track.title} · ${track.artist}` }}</p>
 
         <div v-if="playlists.length" class="sh-list">
           <button

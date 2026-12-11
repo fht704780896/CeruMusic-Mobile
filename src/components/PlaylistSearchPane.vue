@@ -105,7 +105,7 @@ defineExpose({ search, clear, ensureSearch })
     <p v-if="loading" class="notice" role="status">正在搜索歌单…</p>
     <div v-if="error" class="notice" role="status">{{ error }} <button v-if="selected" @click="search()">重试</button></div>
     <button v-for="item in results" :key="rowKey(item)" class="playlist-row" :disabled="!selected?.methods.includes('playlists.get')" @click="open(item)">
-      <img :src="art(item)" alt="" @error="($event.target as HTMLImageElement).src = '/default-cover.png'" />
+      <img :src="art(item)" alt="" loading="lazy" decoding="async" referrerpolicy="no-referrer" @error="($event.target as HTMLImageElement).src = '/default-cover.png'" />
       <span class="grow"><strong class="clamp-2">{{ item.title || '未命名歌单' }}</strong><small>{{ item.playlist?.author || item.subtitle || selected?.name }}<template v-if="typeof item.playlist?.trackCount === 'number'"> · {{ item.playlist.trackCount }} 首</template></small><small v-if="!selected?.methods.includes('playlists.get')">该音源支持搜索，暂不支持读取曲目</small></span><Icon name="chevron" :size="15" />
     </button>
     <p v-if="searched && !loading && !results.length && !error" class="notice">平台没有返回匹配歌单；下方本地结果独立展示。</p>

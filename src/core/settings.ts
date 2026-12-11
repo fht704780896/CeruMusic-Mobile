@@ -55,6 +55,8 @@ export interface AppSettings {
   pluginAutoUpdate: boolean
   /** Keep played audio on disk so replaying a song costs no traffic. */
   playbackCache: boolean
+  /** Prefer low bandwidth: no preload/cloud lyrics, low quality, Wi-Fi-only downloads. */
+  dataSaver: boolean
   /** Put the current lyric line into the media title for ROM islands that ignore Lyricon. */
   islandCompat: boolean
   /** Empty means follow the playback quality. */
@@ -94,11 +96,29 @@ export const settingsState = reactive<AppSettings>({
   verboseLogs: true,
   pluginAutoUpdate: true,
   playbackCache: true,
+  dataSaver: false,
   islandCompat: false,
   downloadQuality: '',
   downloadConcurrency: 2,
-  version: 4
+  version: 5
 })
+
+/**
+ * Strict network gate for data-saver downloads/sync.
+ * Unknown connection types are treated as metered; user-initiated playback still works.
+ */
+export function dataSaverAllowsNetwork(): boolean {
+  if (!settingsState.dataSaver) return true
+  if (typeof navigator === 'undefined' || navigator.onLine === false) return false
+  const connection = (navigator as Navigator & {
+    connection?: { type?: string; effectiveType?: string; saveData?: boolean }
+  }).connection
+  if (connection?.saveData) return false
+  const type = String(connection?.type || '').toLowerCase()
+  if (!type || (type !== 'wifi' && type !== 'ethernet')) return false
+  if (/2g/.test(String(connection?.effectiveType || '').toLowerCase())) return false
+  return true
+}
 
 /** Only copy known keys with the same primitive type as their defaults. */
 function sanitizeSaved(raw: Record<string, unknown>): Partial<AppSettings> {
@@ -123,7 +143,7 @@ export function restoreSettings(): void {
           ? { ...(parsed as Record<string, unknown>) }
           : null
       if (saved) {
-        if (saved.version !== 2 && saved.version !== 3) {
+        if (typeof saved.version !== 'number' || saved.version < 2) {
           // v1 defaulted to 128k, which made plugins with higher tiers feel low.
           if (saved.quality === '128k') saved.quality = ''
           saved.version = 2
@@ -138,6 +158,11 @@ export function restoreSettings(): void {
           // v4 disables the native player until its Android build is verified on device.
           saved.useNativePlayer = false
           saved.version = 4
+        }
+        if (typeof saved.version !== 'number' || saved.version < 5) {
+          // v5 adds data-saver mode; existing users keep their current behaviour.
+          saved.dataSaver = false
+          saved.version = 5
         }
         // 旧版本只有歌词字体；升级后沿用为全局字体
         if (!saved.fontFamily && typeof saved.lyricFont === 'string') {

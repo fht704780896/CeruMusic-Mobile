@@ -1,5 +1,6 @@
 import { requestRemote } from '../plugin/network'
 import { idb } from '../storage/idb'
+import { settingsState } from '../settings'
 import type { Track } from '../track'
 import type { LyricLine } from '../playback/player'
 
@@ -22,6 +23,7 @@ const NETEASE_REFERER = 'https://music.163.com/'
 const MIN_SCORE = 55
 const LYRIC_CACHE_PREFIX = 'lyrics.'
 const lyricCache = new Map<string, CloudLyricsResult | null>()
+const lyricInflight = new Map<string, Promise<CloudLyricsResult | null>>()
 
 interface ParsedLine {
   time: number
@@ -397,9 +399,12 @@ export async function matchCloudLyrics(
   track: Track,
   force = false
 ): Promise<CloudLyricsResult | null> {
+  if (settingsState.dataSaver) return null
   const key = `${track.pluginId}:${track.providerId}:${track.id}:${track.title}:${track.artist}`
   if (!force) {
     if (lyricCache.has(key)) return lyricCache.get(key) ?? null
+    const pending = lyricInflight.get(key)
+    if (pending) return pending
     try {
       const cached = await idb.get<CloudLyricsResult | null>('kv', LYRIC_CACHE_PREFIX + key)
       if (cached !== undefined) {
@@ -409,28 +414,33 @@ export async function matchCloudLyrics(
     } catch {}
   }
 
-  const hasCjk = /[\u3400-\u9fff]/.test(`${track.title} ${track.artist}`)
-  const settled = await Promise.allSettled([
-    fetchQQ(track),
-    fetchLrcLib(track),
-    fetchNetEase(track)
-  ])
-  const results = settled.flatMap((item) => (item.status === 'fulfilled' ? item.value : []))
-  const ranked = results
-    .filter((item) => item.score >= MIN_SCORE)
-    .map((item) => {
-      const chineseSource = item.source === 'QQ音乐' || item.source === '网易云'
-      const sourceBonus = hasCjk ? (chineseSource ? 5 : 0) : item.source === 'LrcLib' ? 5 : 0
-      return { item, rank: item.score + sourceBonus }
-    })
-    .sort((a, b) => b.rank - a.rank)
-  const best = ranked[0]?.item ?? null
-  lyricCache.set(key, best)
-  if (lyricCache.size > 200) {
-    const oldest = lyricCache.keys().next().value
-    if (oldest) lyricCache.delete(oldest)
-  }
-  // Persist both hits and misses so retries after a restart do not refetch.
-  void idb.set('kv', LYRIC_CACHE_PREFIX + key, best).catch(() => undefined)
-  return best
+  const task = (async () => {
+    const hasCjk = /[\u3400-\u9fff]/.test(`${track.title} ${track.artist}`)
+    const settled = await Promise.allSettled([
+      fetchQQ(track),
+      fetchLrcLib(track),
+      fetchNetEase(track)
+    ])
+    const results = settled.flatMap((item) => (item.status === 'fulfilled' ? item.value : []))
+    const ranked = results
+      .filter((item) => item.score >= MIN_SCORE)
+      .map((item) => {
+        const chineseSource = item.source === 'QQ音乐' || item.source === '网易云'
+        const sourceBonus = hasCjk ? (chineseSource ? 5 : 0) : item.source === 'LrcLib' ? 5 : 0
+        return { item, rank: item.score + sourceBonus }
+      })
+      .sort((a, b) => b.rank - a.rank)
+    const best = ranked[0]?.item ?? null
+    lyricCache.set(key, best)
+    if (lyricCache.size > 200) {
+      const oldest = lyricCache.keys().next().value
+      if (oldest) lyricCache.delete(oldest)
+    }
+    // Persist both hits and misses so retries after a restart do not refetch.
+    void idb.set('kv', LYRIC_CACHE_PREFIX + key, best).catch(() => undefined)
+    return best
+  })()
+  lyricInflight.set(key, task)
+  try { return await task }
+  finally { if (lyricInflight.get(key) === task) lyricInflight.delete(key) }
 }

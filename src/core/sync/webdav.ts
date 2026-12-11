@@ -440,8 +440,30 @@ function snapshotText(connection: WebDavConnection): string {
   const withHistory = { ...local, version: 2 as const, tombstones: baseline?.tombstones || [] }
   return snapshotTextOf(withHistory)
 }
-async function readRemote(connection: WebDavConnection): Promise<RemoteState> {
-  const response = await webDavRequest(connection, 'GET', CURRENT_FILE)
+async function readRemote(
+  connection: WebDavConnection,
+  expected?: { etag?: string; baseline?: LibrarySnapshot },
+  retried = false
+): Promise<RemoteState> {
+  const conditionalEtag = strongETag(expected?.etag) && expected?.baseline ? expected.etag : undefined
+  const response = await webDavRequest(
+    connection,
+    'GET',
+    CURRENT_FILE,
+    undefined,
+    conditionalEtag ? { 'If-None-Match': conditionalEtag } : {}
+  )
+  if (response.status === 304 && conditionalEtag && expected?.baseline) {
+    try {
+      return {
+        missing: false,
+        snapshot: parseLibrarySnapshot(JSON.stringify(expected.baseline)),
+        etag: conditionalEtag,
+        legacy: false
+      }
+    } catch { /* 本地基线损坏时回退到完整读取，让调用方给出明确错误 */ }
+  }
+  if (response.status === 304 && !retried) return readRemote(connection, undefined, true)
   if (response.status === 404) return { missing: true }
   status(response, [200])
   if (!strongETag(response.headers.etag)) fail('UNVERIFIED', '远端快照没有可验证的强 ETag；已停止同步，本地库未修改')
@@ -512,7 +534,7 @@ export async function syncNow(connection: WebDavConnection): Promise<SyncResult>
       try { baseline = parseLibrarySnapshot(JSON.stringify(entry.baseline)) }
       catch { fail('BASELINE', '本地同步基线损坏，已停止同步；本地库未修改。请移除此连接后重新建立基线') }
     }
-    let remote = await readRemote(valid)
+    let remote = await readRemote(valid, { etag: previousRemoteEtag, baseline })
     entry.remoteAt = Date.now()
     entry.remoteExists = !remote.missing
     let merged = mergeSnapshots(local, baseline, baseline || local, { now: startedAt })

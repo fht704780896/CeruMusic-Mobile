@@ -36,7 +36,10 @@ const server = http.createServer(async (req, res) => {
     if (mode !== 'ignore-conditions' && req.headers['if-match'] && req.headers['if-match'] !== existing.etag) { res.writeHead(412); return res.end() }
     remote.delete(file); res.writeHead(204); return res.end()
   }
-  if (req.method === 'GET' || req.method === 'HEAD') { res.writeHead(200, { ETag: existing.etag, 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(existing.body) }); return res.end(req.method === 'HEAD' ? '' : existing.body) }
+  if (req.method === 'GET' || req.method === 'HEAD') {
+    if (req.headers['if-none-match'] === existing.etag) { res.writeHead(304, { ETag: existing.etag }); return res.end() }
+    res.writeHead(200, { ETag: existing.etag, 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(existing.body) }); return res.end(req.method === 'HEAD' ? '' : existing.body)
+  }
   res.writeHead(405); res.end()
 })
 await new Promise(resolve => server.listen(0, '127.0.0.1', resolve)); port = server.address().port
@@ -122,6 +125,9 @@ try {
   const coreSync = await a.webdav.syncNow(ca)
   check('syncNow establishes a per-connection baseline', a.webdav.getSyncStatus(ca).hasBaseline)
   check('syncNow returns a real sync state', ['up-to-date', 'pushed', 'pulled', 'merged'].includes(coreSync.status))
+  const beforeConditional = requests.length
+  await a.webdav.syncNow(ca)
+  check('unchanged follow-up sync uses conditional GET', requests.slice(beforeConditional).some(r => r.method === 'GET' && r.ifNone), true)
   const legacy = environment(), legacyConnection = await legacy.webdav.saveConnection(input)
   const legacyBody = { schema: 'ceru.library.sync', version: 1, createdAt: '2026-01-02T03:04:05.000Z',
     favorites: [{ id: 'legacy-fav', title: '旧收藏', artist: '', album: '', durationMs: 1000, artwork: '/default-cover.png', qualities: ['128k'], source: { manifestId: 'fixture', providerId: 'kw', kind: 'track', id: 'legacy-fav', requiresRebind: false } }],

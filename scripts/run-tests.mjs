@@ -8,14 +8,16 @@ const SUITES = {
   smoke: [
     'test-list-window.mjs',
     'test-player-morph.mjs',
-    'test-playback-resilience.mjs'
+    'test-playback-resilience.mjs',
+    'test-queue-batch.mjs'
   ],
   ui: [
     'test-search-entry-motion.mjs',
     'test-player-morph.mjs',
     'test-lyric-clock.mjs',
     'test-plugin-import.mjs',
-    'test-tab-motion.mjs'
+    'test-tab-motion.mjs',
+    'test-queue-batch.mjs'
   ]
 }
 SUITES.all = [...new Set([...SUITES.smoke, ...SUITES.ui])]

@@ -50,6 +50,22 @@ const lyricHits = ref<Record<string, string>>({})
 const lyricProgress = ref({ done: 0, total: 0 })
 /** 歌词库认出来了、但当前音源搜不到的歌，用来解释「为什么是空的」。 */
 const lyricMissing = ref<string[]>([])
+/** 仅为这一句歌词展开更多候选；换词后自动失效。 */
+const lyricExpandedKey = ref('')
+const LYRIC_SEARCH_CACHE_TTL_MS = 30 * 60_000
+const lyricCatalogCache = new Map<string, { at: number; value: LyricCandidate[] }>()
+const lyricPoolCache = new Map<string, { at: number; value: Track[] }>()
+
+function cachedSearchValue<T>(cache: Map<string, { at: number; value: T }>, key: string): T | undefined {
+  const hit = cache.get(key)
+  if (!hit || Date.now() - hit.at > LYRIC_SEARCH_CACHE_TTL_MS) return undefined
+  return hit.value
+}
+
+function rememberSearchValue<T>(cache: Map<string, { at: number; value: T }>, key: string, value: T): void {
+  cache.set(key, { at: Date.now(), value })
+  if (cache.size > 60) cache.delete(cache.keys().next().value!)
+}
 
 function setMode(next: SearchMode): void {
   if (mode.value === next) return
@@ -59,6 +75,7 @@ function setMode(next: SearchMode): void {
   lyricHits.value = {}
   lyricProgress.value = { done: 0, total: 0 }
   lyricMissing.value = []
+  lyricExpandedKey.value = ''
   error.value = ''
   if (query.value.trim()) void runSearch()
 }
@@ -416,7 +433,8 @@ function pickBestMatch(tracks: Track[], candidate: LyricCandidate): Track | null
 async function searchByLyric(
   provider: ProviderHandle,
   snippet: string,
-  seq: number
+  seq: number,
+  expanded = false
 ): Promise<{ tracks: Track[]; lines: Record<string, string>; missing: string[] }> {
   const hits: Track[] = []
   const lines: Record<string, string> = {}
@@ -430,9 +448,14 @@ async function searchByLyric(
     if (line) lines[key] = line
   }
 
-  const catalog = await searchLyricCatalog(snippet).catch(() => [] as LyricCandidate[])
+  const catalogKey = `catalog:${snippet}`
+  let catalog = cachedSearchValue(lyricCatalogCache, catalogKey)
+  if (!catalog) {
+    catalog = await searchLyricCatalog(snippet).catch(() => [] as LyricCandidate[])
+    rememberSearchValue(lyricCatalogCache, catalogKey, catalog)
+  }
   if (seq !== requestSeq) return { tracks: [], lines: {}, missing: [] }
-  const picks = catalog.slice(0, 6)
+  const picks = catalog.slice(0, expanded ? 12 : 4)
   lyricProgress.value = { done: 0, total: picks.length }
 
   let cursor = 0
@@ -467,22 +490,29 @@ async function searchByLyric(
       await resolveOne(candidate)
     }
   }
-  await Promise.all(Array.from({ length: 3 }, worker))
+  await Promise.all(Array.from({ length: 2 }, worker))
 
   if (!hits.length && seq === requestSeq) {
-    // 歌词库没直给：把歌词里的词当关键词搜一遍，再用云端歌词逐首核对
-    const pool = new Map<string, Track>()
-    for (const term of lyricSearchTerms(snippet)) {
-      if (seq !== requestSeq) break
-      try {
-        for (const track of await providerCandidates(provider, term)) {
-          const key = `${track.providerId}:${track.id}`
-          if (!pool.has(key)) pool.set(key, track)
-        }
-      } catch {}
+    // 歌词库没直给：把歌词里的词当关键词搜一遍，再用云端歌词逐首核对。
+    // 候选池按音源+歌词缓存，展开更多结果时不再重复打音源搜索。
+    const poolKey = `pool:${providerKey.value}:${snippet}`
+    let poolTracks = cachedSearchValue(lyricPoolCache, poolKey)
+    if (!poolTracks) {
+      const pool = new Map<string, Track>()
+      for (const term of lyricSearchTerms(snippet)) {
+        if (seq !== requestSeq) break
+        try {
+          for (const track of await providerCandidates(provider, term)) {
+            const key = `${track.providerId}:${track.id}`
+            if (!pool.has(key)) pool.set(key, track)
+          }
+        } catch {}
+      }
+      poolTracks = [...pool.values()]
+      rememberSearchValue(lyricPoolCache, poolKey, poolTracks)
     }
     if (seq !== requestSeq) return { tracks: [], lines: {}, missing: [] }
-    const candidates = [...pool.values()].slice(0, 10)
+    const candidates = poolTracks.slice(0, expanded ? 16 : 6)
     let index = 0
     lyricProgress.value = { done: 0, total: candidates.length }
     const verify = async (): Promise<void> => {
@@ -499,7 +529,7 @@ async function searchByLyric(
         }
       }
     }
-    await Promise.all(Array.from({ length: 4 }, verify))
+    await Promise.all(Array.from({ length: 2 }, verify))
   }
 
   const missing = catalog
@@ -556,7 +586,8 @@ async function runSearch(): Promise<void> {
   relaxedQuery.value = ''
   try {
     if (mode.value === 'lyric') {
-      const found = await searchByLyric(provider, text, seq)
+      const expanded = lyricExpandedKey.value === text
+      const found = await searchByLyric(provider, text, seq, expanded)
       if (seq !== requestSeq) return
       results.value = found.tracks
       appliedQuery.value = text
@@ -596,6 +627,15 @@ async function runSearch(): Promise<void> {
 
 function submitSearch(): void {
   if (composing.value) return
+  void runSearch()
+}
+
+const lyricIsExpanded = computed(() => Boolean(query.value.trim()) && lyricExpandedKey.value === query.value.trim())
+function toggleLyricExpansion(): void {
+  if (mode.value !== 'lyric' || loading.value) return
+  const text = query.value.trim()
+  if (!text) return
+  lyricExpandedKey.value = lyricIsExpanded.value ? '' : text
   void runSearch()
 }
 
@@ -718,6 +758,7 @@ function stopPendingSearch(): void {
   requestSeq += 1
   loading.value = false
   lyricProgress.value = { done: 0, total: 0 }
+  lyricExpandedKey.value = ''
   composing.value = false
   inputRef.value?.blur()
   focused.value = false
@@ -923,6 +964,14 @@ onBeforeUnmount(stopPendingSearch)
         <div class="row g8 mt8">
           <button class="btn btn-ghost btn-sm" @click="reset">改搜</button>
           <button
+            v-if="mode === 'lyric' && query.trim()"
+            class="btn btn-tint btn-sm"
+            :disabled="loading"
+            @click="toggleLyricExpansion"
+          >
+            {{ lyricIsExpanded ? '收起候选' : '更多候选' }}
+          </button>
+          <button
             v-if="otherProvider"
             class="btn btn-tint btn-sm"
             @click="choose(otherProvider)"
@@ -943,9 +992,19 @@ onBeforeUnmount(stopPendingSearch)
               另有 {{ lyricMissing.length }} 首只在歌词库里
             </span>
           </div>
-          <button class="btn btn-primary btn-sm" @click="playAll">
-            <Icon name="play" :size="13" /> 播放全部
-          </button>
+          <div class="row g6">
+            <button
+              v-if="mode === 'lyric' && query.trim()"
+              class="btn btn-ghost btn-sm"
+              :disabled="loading"
+              @click="toggleLyricExpansion"
+            >
+              {{ lyricIsExpanded ? '收起候选' : '更多候选' }}
+            </button>
+            <button class="btn btn-primary btn-sm" @click="playAll">
+              <Icon name="play" :size="13" /> 播放全部
+            </button>
+          </div>
         </div>
 
         <div class="pad">
